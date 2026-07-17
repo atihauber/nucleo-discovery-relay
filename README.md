@@ -27,17 +27,28 @@ bridge or router.
 
 ## Structure
 
-- `prototype-micropython/` — Phase 1: rapid prototyping on a patched
-  MicroPython build, used to validate protocol behavior and VLAN-hook
-  design before committing to a full C rewrite.
+- `prototype-micropython/` — Phase 1: rapid prototyping on stock/patched
+  MicroPython, used to validate protocol behavior and VLAN-hook design
+  before committing to a full C rewrite.
 - `firmware/` — Phase 2: the production firmware, pure C on STM32 HAL /
   LwIP, no MicroPython runtime. This is the actual deliverable.
 - `docs/` — protocol notes and design rationale.
 - `hardware/` — physical setup, trunk port config, power notes.
 
+## Development environment
+
+Developed natively on Linux Mint — no containerized/browser IDE. Needed
+tools: `stlink-tools` (flashing via ST-Link), `mpremote` (MicroPython
+REPL/file access, Phase 1), and PlatformIO via VS Code (Phase 2, C
+firmware). See `prototype-micropython/PHASE1-BASELINE.md` for the exact
+setup steps and gotchas encountered getting this running.
+
 ## Status
 
-Phase 1 (MicroPython prototype) — in progress.
+Phase 1 (MicroPython prototype) — baseline validated (stock firmware,
+Ethernet, DHCP, UDP send all confirmed working). Next: test how a stock
+build behaves on an 802.1Q trunk port, before writing any VLAN hook
+patch.
 
 ## Related
 

@@ -27,11 +27,40 @@ before any VLAN-hook patching begins.
 ## Not yet tested
 
 - [ ] Receiving UDP (only send confirmed so far)
-- [ ] Behavior on an 802.1Q trunk port (tested so far only on a normal
-      single-VLAN access port)
 - [ ] Whether stock lwIP (no `ETHARP_SUPPORT_VLAN`) drops tagged frames
       silently or errors visibly — next milestone to test, before
       writing any hook code
+
+## Trunk port negative-control test (2026-07-15)
+
+Switch port configured as 802.1Q trunk: Trusted(9) + Kids(237) tagged,
+native/untagged network pointed at a dedicated dead-end VLAN (`_unused`,
+VLAN 999, no gateway, no DHCP — pure L2, unreachable from anywhere).
+
+Result on **stock, unpatched** MicroPython:
+```
+>>> lan.ifconfig('dhcp')
+OSError: timeout waiting for DHCP to get IP address
+```
+
+This is the expected/correct result — confirms:
+- Switch-side trunk config is correct (no untagged leak into Trusted or
+  Kids; the board genuinely lands on the dead-end native VLAN when
+  sending untagged frames, and gets nothing, as designed).
+- Stock lwIP cannot parse 802.1Q tags at all (no `ETHARP_SUPPORT_VLAN`),
+  so it has no path to a real VLAN through this trunk port as-is.
+
+**Open question, not yet answered:** does this failure mean tagged
+frames are being silently dropped *after* reaching the MCU (i.e. lwIP
+receives them but can't parse the tag and discards), or dropped earlier
+at the HAL/DMA receive stage before ever reaching lwIP's
+`ethernet_input()`? This distinction matters for the hook patch — if
+frames never even reach lwIP, the hook alone won't be sufficient and
+the HAL Ethernet driver itself may need attention too. Next step: get
+lower-level visibility (e.g. raw driver/DMA-level frame counters, or a
+promiscuous capture on the switch side to confirm frames are actually
+being transmitted onto this port at all) before writing the
+`LWIP_HOOK_VLAN_CHECK` patch.
 
 ## Known quirks encountered
 
