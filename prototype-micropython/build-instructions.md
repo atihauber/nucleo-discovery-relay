@@ -48,19 +48,38 @@ Ethernet support that the stock build had.
 
 ## Expected friction points (not yet resolved, log outcomes here)
 
-- **Header ordering**: `vlan_relay.h` forward-declares lwIP structs
-  rather than including full headers, specifically to avoid a
-  circular-include problem with `lwipopts.h` being processed early in
-  lwIP's bootstrap. This is a reasonable, commonly-used pattern but
-  **has not been build-tested yet** -- the first build attempt may
-  surface include-order errors that need iterating on. Log the actual
-  compiler output here once attempted, don't assume this is correct
-  until a clean build is achieved.
-- **VLAN_ID() macro**: `vlan_relay.c` uses `VLAN_ID(vlan)` to extract
-  the VLAN ID from the `eth_vlan_hdr` struct -- confirm this macro
-  exists and behaves as expected (it's used in lwIP's own
-  `ethernet.c`, so it should be available, but hasn't been directly
-  confirmed against this exact lwIP version yet).
+- **Header ordering**: RESOLVED -- built cleanly on first attempt, see
+  PHASE1-VLAN-HOOK-MILESTONE.md. The forward-declaration approach in
+  `vlan_relay.h` worked as hoped.
+- **VLAN_ID() macro**: RESOLVED -- confirmed working via the successful
+  DHCP-over-tagged-VLAN test in PHASE1-VLAN-HOOK-MILESTONE.md.
+- **SRC_USERMOD_C vs SRC_USERMOD_LIB_C**: `vlan_relay.c` now contains
+  `MP_REGISTER_MODULE`/`MP_QSTR_` usage (the `vlanrelay` Python module
+  binding), which means it MUST be listed under `SRC_USERMOD_C` in
+  `micropython.mk`, not `SRC_USERMOD_LIB_C` -- the latter skips qstr
+  scanning and the module would silently fail to appear in Python even
+  though the C code compiles fine. Already fixed in the current
+  `micropython.mk`, documented here in case this file is ever
+  refactored and the distinction gets lost again.
+
+## Testing the vlanrelay Python module (after rebuilding)
+
+Once rebuilt and reflashed with the updated `vlan_relay.c`
+(mailbox + `vlanrelay.set_next_vlan`), verify from the REPL:
+
+```python
+import vlanrelay
+vlanrelay.set_next_vlan(9)      # should succeed silently
+vlanrelay.set_next_vlan(237)    # should succeed silently
+vlanrelay.set_next_vlan(50)     # should raise ValueError (not whitelisted)
+```
+
+Then confirm the mailbox actually influences transmit behavior: use
+`set_next_vlan(9)` immediately before a `sendto()` and check via the
+switch mirror capture (same tcpdump setup as Phase 1 baseline) that
+the resulting frame is tagged VLAN 9, not 237 -- this is the real
+end-to-end proof that Python now controls per-packet VLAN tagging,
+not just a hardcoded default.
 
 ## Flashing the custom build
 
