@@ -33,6 +33,17 @@ VLAN 9" vs "VLAN 237." The hook only receives low-level C data
 
 ## The solution: a tiny stateful "mailbox" between Python and C
 
+**Update, Phase 1 dual-MAC redesign:** the mailbox described below is
+now **sticky** (persists until explicitly changed), not consumed after
+a single read as originally designed. See
+`docs/dual-mac-redesign.md` for why: lwIP generates plenty of its own
+autonomous background traffic (ARP resolution, ARP replies, DHCP
+retries) that never goes through a Python `sendto()` call at all, so a
+consume-after-read mailbox left that traffic permanently falling back
+to "unset" (untagged). A sticky mailbox means "whichever identity
+Python last selected" governs everything until changed again,
+covering both explicit sends and autonomous background traffic alike.
+
 The approach: before calling `sendto()`, Python calls a new,
 Python-callable function that stashes "the VLAN ID for the next
 outgoing packet" in a C global variable. `vlan_relay_set` (the
