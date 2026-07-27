@@ -40,6 +40,23 @@
 #include "py/obj.h"
 #include "py/runtime.h"
 
+/* Set to 1 to restore the full per-packet debug tracing used during
+ * the original transmit-path investigation (see
+ * PHASE1-VLANRELAY-MODULE-MILESTONE.md / relay-core-design.md).
+ * Default OFF for normal/unattended operation -- printing on every
+ * single packet is useful for debugging but wasteful (and slow, given
+ * this goes out over a UART-speed USB CDC console) for real traffic
+ * over a week-long run. */
+#ifndef DEBUG_PRINTS
+#define DEBUG_PRINTS 0
+#endif
+
+#if DEBUG_PRINTS
+#define DBG_PRINTF(...) printf(__VA_ARGS__)
+#else
+#define DBG_PRINTF(...) do { } while (0)
+#endif
+
 /* Configure these to match the Omada trunk port config on Port 5.
  * See docs/vlan-hook-design.md and hardware/wiring-notes.md in the
  * project repo for the switch-side configuration these must match. */
@@ -138,10 +155,7 @@ vlan_relay_set(struct netif *netif, struct pbuf *p,
 
     int32_t vlan_id = next_vlan_mailbox; /* NOT reset after read -- sticky */
 
-    /* TEMP DEBUG (Phase 1 transmit-path investigation, see
-     * PHASE1-VLANRELAY-MODULE-MILESTONE.md / relay-core-design.md
-     * for context). Remove once the silent-drop issue is resolved. */
-    printf("vlan_relay_set: mailbox was %d, pbuf len=%d, eth_type=0x%04x, "
+    DBG_PRINTF("vlan_relay_set: mailbox was %d, pbuf len=%d, eth_type=0x%04x, "
         "PBUF_LINK_HLEN=%d\n",
         (int)vlan_id, (int)p->tot_len, (unsigned int)eth_type,
         (int)PBUF_LINK_HLEN);
@@ -237,7 +251,7 @@ vlanrelay_announce(mp_obj_t vlan_id_obj) {
 
     err_t result = etharp_gratuitous(netif_default);
 
-    printf("vlanrelay_announce: vlan=%d, etharp_gratuitous returned %d\n",
+    DBG_PRINTF("vlanrelay_announce: vlan=%d, etharp_gratuitous returned %d\n",
         (int)vlan_id, (int)result);
 
     if (result != ERR_OK) {
