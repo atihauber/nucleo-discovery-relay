@@ -37,30 +37,49 @@ the original goal of the entire project, achieved.
    Python sends AND lwIP's own autonomous background traffic (ARP,
    DHCP retries) correctly inherit the active identity.
 
-## Known loose ends, worth cleaning up before calling this "done done"
+## Known loose ends (updated 2026-07-16, day after initial completion)
 
-- **Static IP for the Trusted identity** (`192.0.2.150`, hardcoded
-  in `vlan_relay.c`) should either use real DHCP (like the Kids
-  identity already does) or be moved to a deliberately-reserved,
-  collision-safe static address. Currently a real (if so-far
-  unrealized) collision risk.
-- **Debug printf statements** throughout `vlan_relay.c` (mailbox
-  state, ethernet_output tracing, DMA buffer hex dumps) were
-  essential for this investigation but are verbose for normal
-  operation -- worth trimming or gating behind a compile-time debug
-  flag before this is considered production-ready.
-- **Port 5's native network** should be double-checked that it's back
-  on `_unused(999)`, not left on `Mgmt(107)` from earlier diagnostic
-  work (see `known-issue-cross-vlan-transmit.md` for why this
-  matters).
-- **SSDP** (the originally-planned second protocol) is still not
-  implemented -- Jellyfin discovery was deliberately built first as
-  the simpler case. The dual-identity architecture built here should
-  generalize to it without needing to revisit the hard parts again.
+**Resolved since initial completion:**
+- ~~Static IP for the Trusted identity~~ -- no longer a loose end, it's
+  an intentional design constraint: the dual-identity architecture
+  requires fixed, known IPs per VLAN (see `docs/dual-mac-redesign.md`);
+  DHCP was only ever used for diagnostic validation, not the real
+  runtime path. `192.0.2.150` / `198.51.100.150` are the correct,
+  permanent values.
+- ~~Debug printf statements~~ -- gated behind `DEBUG_PRINTS` (default
+  off) in `vlan_relay.c`. The temporary tracing added to *vendored*
+  files (`lib/lwip/src/netif/ethernet.c`, `ports/stm32/eth.c`) during
+  the original investigation has been reverted entirely (those aren't
+  part of this repo, just local build-tree state).
+- ~~Port 5's native network~~ -- confirmed reverted back to
+  `_unused(999)`.
+- ~~SSDP~~ -- implemented and confirmed working end-to-end (see
+  `SSDP-SUCCESS.md`).
+
+**New infrastructure added for unattended week-long deployment:**
+- `combined_relay.py` -- both protocols (Jellyfin + SSDP) sharing one
+  `select()`-based loop, since only one `while True: recvfrom()` loop
+  can run at a time on this single-threaded board.
+- `boot.py` -- auto-starts the interface + relay on every power-up/
+  reset, no manual REPL interaction needed.
+- Hardware watchdog (`machine.WDT`, 8s timeout, fed once per loop
+  iteration) -- force-resets the MCU if it hangs or an exception
+  somehow escapes the loop's own broad exception handling.
+  **CAVEAT: only the happy path (normal feeding) has been confirmed
+  in real testing so far -- the actual failure path (does it really
+  reset when starved) has NOT yet been deliberately tested.** Worth
+  doing that test early in the week's run while still paying
+  attention, rather than trusting it blind for the full week.
+
+**Still open:**
 - **Phase 2 (C port)** -- the whole point of the MicroPython prototype
   phase was to validate the approach before a from-scratch C rewrite
-  for the portfolio-facing firmware. That work has not started yet;
-  everything in this milestone is still the MicroPython prototype.
+  for the portfolio-facing firmware. Not started; everything so far is
+  still the MicroPython prototype, now deployed for real-world
+  validation over a week-long trial before that rewrite begins.
+- **ACL rules for actual streaming** (not just discovery) not yet
+  added -- discovery relay is being tested standalone first, per the
+  planned rollout order (test relay -> add ACLs -> move the TVs).
 
 ## Reflection
 
