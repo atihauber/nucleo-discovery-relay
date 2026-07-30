@@ -10,34 +10,102 @@ either, without blocking on one while the other has pending traffic.
 
 Run from boot.py (see boot.py in this directory) for unattended
 operation, or manually from the REPL:
+    import network
+    lan = network.LAN()
+    lan.active(True)
     import combined_relay
-    combined_relay.run()
+    combined_relay.run(lan=lan)
 """
 
 import socket
 import select
 import time
 import vlanrelay
+import arp_keepalive
 
-# --- Shared VLAN/identity config -------------------------------------------
+# --- Identity configuration -------------------------------------------------
+#
+# This is now the single source of truth for registered VLAN
+# identities -- add an entry here (and, separately, add the matching
+# switch trunk-port tag + Omada gateway/ACL config) to bring a new
+# VLAN into the relay. No firmware rebuild needed; vlan_relay.c's
+# identity table is populated at runtime via register_identity() below.
+#
+# NOTE (routing policy, see docs/n-identity-generalization.md): the
+# relay logic further down still uses a simple "toggle to the other
+# VLAN" rule, which is only well-defined for exactly 2 identities.
+# Adding a 3rd+ entry here will register it (and keep its ARP entry
+# alive via arp_keepalive), but the actual query/reply RELAY logic
+# will need a real routing-policy decision before a 3rd VLAN can
+# meaningfully participate in discovery relay -- not yet implemented.
 
-VLAN_TRUSTED = 9
-VLAN_KIDS = 237
+IDENTITIES = [
+    {
+        "vlan_id": 9,
+        "mac": b"\x02\x00\x00\x00\x00\xA9",
+        "dhcp": True,
+    },
+    {
+        "vlan_id": 237,
+        "mac": b"\x02\x00\x00\x00\x00\xAD",
+        "dhcp": True,
+    },
+]
 
-PREFIX_TRUSTED = "192.0.2."
-PREFIX_KIDS = "198.51.100."
-
-IDENTITY_IP = {
-    VLAN_TRUSTED: "192.0.2.150",
-    VLAN_KIDS: "198.51.100.150",
-}
+PLACEHOLDER_IP = b"\x00\x00\x00\x00"
 
 PENDING_TIMEOUT_MS = 5000
 
+# --- Protocol allow-list -----------------------------------------------------
+#
+# This is the single, explicit, auditable list of what this relay is
+# willing to forward. Nothing outside this table is ever relayed --
+# there is no fallback path, no "relay anything on these ports", and
+# no implicit behavior. To allow a third protocol, add an entry here;
+# to confirm ONLY Jellyfin + SSDP are relayed, this table IS the
+# answer (read it, don't go hunting through handler logic).
+#
+# Each entry:
+#   name       -- for logging only
+#   port       -- local UDP port this protocol listens on
+#   dest       -- where to resend a matched query: either a literal
+#                 ("255.255.255.255" for broadcast) or "MULTICAST_GROUP"
+#                 meaning use the protocol's own multicast group
+#                 (only meaningful when group is also set)
+#   group      -- multicast group to join for receiving (None = no
+#                 join needed, e.g. plain broadcast protocols)
+#   is_query   -- function(data) -> bool, True if this payload is a
+#                 discovery query eligible for relay
+#   is_reply   -- function(data) -> bool, True if this payload is a
+#                 reply eligible for relay back to a pending requester
+#
+# Anything that matches neither is_query nor is_reply is logged (if
+# DEBUG) and dropped -- never forwarded, never queued, never acted on.
+
+PROTOCOLS = [
+    {
+        "name": "jellyfin",
+        "port": 7359,
+        "dest": "255.255.255.255",
+        "group": None,
+        "is_query": lambda d: d == b"who is JellyfinServer?",
+        "is_reply": lambda d: d[:1] == b"{",
+    },
+    {
+        "name": "ssdp",
+        "port": 1900,
+        "dest": "239.255.255.250",
+        "group": "239.255.255.250",
+        "is_query": lambda d: d[:8] == b"M-SEARCH",
+        "is_reply": lambda d: d[:8] == b"HTTP/1.1",
+    },
+]
+
 # Set DEBUG = True to restore full per-packet logging (mailbox state,
 # ethernet_output tracing, DMA hex dumps come from the C layer and are
-# controlled separately -- see firmware-patch/vlan_relay.c's DEBUG_PRINTS
-# flag). This Python-level DEBUG only controls THIS file's own prints.
+# controlled separately -- see firmware-patch/config.h's
+# VLAN_RELAY_DEBUG_PRINTS). This Python-level DEBUG only controls THIS
+# file's own prints.
 DEBUG = False
 
 
@@ -46,92 +114,183 @@ def log(*args):
         print(*args)
 
 
-def vlan_of(ip):
-    if ip.startswith(PREFIX_TRUSTED):
-        return VLAN_TRUSTED
-    if ip.startswith(PREFIX_KIDS):
-        return VLAN_KIDS
-    return None
-
-
-def other_vlan(vlan):
-    return VLAN_KIDS if vlan == VLAN_TRUSTED else VLAN_TRUSTED
-
-
 def ip_str_to_bytes(ip_str):
     parts = ip_str.split(".")
     return bytes(int(p) for p in parts)
 
 
-# --- Jellyfin ----------------------------------------------------------------
-
-JELLYFIN_PORT = 7359
-JELLYFIN_QUERY = b"who is JellyfinServer?"
+def ip_bytes_to_str(ip_bytes):
+    return ".".join(str(b) for b in ip_bytes)
 
 
-def handle_jellyfin(sock, pending, data, addr):
-    src_ip, src_port = addr
-    src_vlan = vlan_of(src_ip)
-    if src_vlan is None:
-        return
-
-    if data == JELLYFIN_QUERY:
-        target_vlan = other_vlan(src_vlan)
-        pending[src_vlan] = (src_ip, src_port, time.ticks_ms())
-        vlanrelay.set_next_vlan(target_vlan)
-        sock.sendto(data, ("255.255.255.255", JELLYFIN_PORT))
-        print("jellyfin: relayed query", src_ip, "-> VLAN", target_vlan)
-
-    elif data[:1] == b"{":
-        client_vlan = other_vlan(src_vlan)
-        entry = pending[client_vlan]
-        if entry is None:
-            return
-        client_ip, client_port, ts = entry
-        if time.ticks_diff(time.ticks_ms(), ts) > PENDING_TIMEOUT_MS:
-            pending[client_vlan] = None
-            return
-        vlanrelay.set_next_vlan(client_vlan)
-        sock.sendto(data, (client_ip, client_port))
-        print("jellyfin: relayed reply ->", client_ip, ":", client_port)
-        pending[client_vlan] = None
-
-    else:
-        log("jellyfin: unhandled payload from", src_ip, len(data))
+# Populated by register_all_identities() once real addresses are known
+# (either the static config below, or whatever DHCP actually handed
+# back) -- everything else in this file reads FROM this, never from
+# IDENTITIES directly, since IDENTITIES may not contain a real IP at
+# all for DHCP-sourced entries.
+_IDENTITY_IP = {}
+_PREFIX_TO_VLAN = {}
+_ALL_VLAN_IDS = [ident["vlan_id"] for ident in IDENTITIES]
 
 
-# --- SSDP ----------------------------------------------------------------
+def _resolve_identity_dhcp(ident, lan, wdt=None):
+    """
+    Bootstrap sequence for a DHCP-sourced identity:
+    1. Register with a placeholder address (0.0.0.0) -- just enough
+       to make this vlan_id/MAC taggable at all, since tagging
+       requires an already-registered identity (see module docstring
+       discussion / commit message for the chicken-and-egg reasoning).
+    2. Switch to it (applies the MAC + placeholder IP + VLAN tag).
+    3. Run DHCP under that now-correctly-tagged identity. Thanks to
+       the sticky mailbox (see docs/dual-mac-redesign.md), the WHOLE
+       multi-packet DORA exchange -- not just the first packet --
+       stays correctly tagged, unlike the original single-shot mailbox
+       design that broke on DHCP retries.
+    4. Re-register the SAME vlan_id with the real, obtained address --
+       register_identity() updates an existing table entry in place
+       rather than erroring on a duplicate vlan_id, so this just works
+       with no new C code needed.
+    """
+    # Bounce the interface before registering/switching. CONFIRMED VIA
+    # TESTING (2026-07-17): without this, a SECOND sequential DHCP
+    # negotiation on the same netif (for a different identity)
+    # silently returns 0.0.0.0 instead of either a real lease or a
+    # timeout error -- lwIP's DHCP client appears to retain state
+    # across negotiations that a plain identity swap (MAC/IP/VLAN via
+    # set_next_vlan) does not clear. A full lan.active(False)/
+    # lan.active(True) cycle does clear it.
+    #
+    # ORDER MATTERS: the bounce must happen BEFORE set_next_vlan(),
+    # not after -- lan.active(True) re-reads the board's hardware
+    # default MAC into netif.hwaddr, which would silently undo our
+    # synthetic identity MAC if applied first. Verified against a
+    # manual REPL test where bounce-then-switch produced a correct
+    # lease and switch-then-bounce (the original, wrong order) did
+    # not.
+    lan.active(False)
+    lan.active(True)
 
-SSDP_PORT = 1900
-SSDP_GROUP = "239.255.255.250"
+    vlanrelay.register_identity(
+        ident["vlan_id"], ident["mac"],
+        PLACEHOLDER_IP, PLACEHOLDER_IP, PLACEHOLDER_IP,
+    )
+    vlanrelay.set_next_vlan(ident["vlan_id"])
+
+    print("dhcp: negotiating for VLAN", ident["vlan_id"], "...")
+    if wdt is not None:
+        # Feed immediately before the blocking call -- DHCP
+        # negotiation alone can approach the watchdog timeout, so this
+        # gives it a fresh full budget rather than whatever's left
+        # over from earlier bootstrap steps.
+        wdt.feed()
+    lan.ifconfig("dhcp")
+    real_ip, real_mask, real_gw, _dns = lan.ifconfig()
+    print("dhcp: VLAN", ident["vlan_id"], "got", real_ip)
+
+    vlanrelay.register_identity(
+        ident["vlan_id"], ident["mac"],
+        ip_str_to_bytes(real_ip), ip_str_to_bytes(real_mask),
+        ip_str_to_bytes(real_gw),
+    )
+    return real_ip
 
 
-def join_multicast_group(sock, local_ip):
-    group_bytes = ip_str_to_bytes(SSDP_GROUP)
+def register_all_identities(lan=None, wdt=None):
+    """
+    Pushes every entry in IDENTITIES down into the C layer's identity
+    table, resolving DHCP-sourced entries first if needed. Must be
+    called once at startup before any set_next_vlan()/announce() call
+    references a VLAN ID.
+
+    lan: the network.LAN() instance -- required if any IDENTITIES
+    entry has "dhcp": True, since DHCP negotiation goes through it.
+    wdt: optional machine.WDT instance. IMPORTANT: this function can
+    block for several seconds per DHCP-sourced identity (real DHCP
+    negotiation, not instant) -- this happens BEFORE the main loop in
+    run() ever starts, meaning the main loop's own wdt.feed() calls
+    haven't begun yet. Without feeding here too, a watchdog armed
+    before calling this (see boot.py) can starve and force-reset the
+    MCU mid-bootstrap -- which looks exactly like a random USB
+    disconnect/reconnect, and was in fact happening (see repo history/
+    commit message for the dmesg log that caught this).
+    """
+    for ident in IDENTITIES:
+        if ident.get("dhcp"):
+            if lan is None:
+                raise ValueError(
+                    "IDENTITIES has a dhcp entry but no lan object was "
+                    "passed to register_all_identities()")
+            real_ip = _resolve_identity_dhcp(ident, lan, wdt)
+        else:
+            vlanrelay.register_identity(
+                ident["vlan_id"], ident["mac"],
+                ip_str_to_bytes(ident["ip"]),
+                ip_str_to_bytes(ident["netmask"]),
+                ip_str_to_bytes(ident["gw"]),
+            )
+            real_ip = ident["ip"]
+
+        _IDENTITY_IP[ident["vlan_id"]] = real_ip
+        prefix = ".".join(real_ip.split(".")[:3]) + "."
+        _PREFIX_TO_VLAN[prefix] = ident["vlan_id"]
+        print("registered identity: VLAN", ident["vlan_id"], "->", real_ip)
+
+        if wdt is not None:
+            wdt.feed()
+
+
+def vlan_of(ip):
+    for prefix, vlan_id in _PREFIX_TO_VLAN.items():
+        if ip.startswith(prefix):
+            return vlan_id
+    return None
+
+
+def other_vlan(vlan):
+    # NOTE: only well-defined for exactly 2 registered identities --
+    # see the routing-policy note above IDENTITIES.
+    for vid in _ALL_VLAN_IDS:
+        if vid != vlan:
+            return vid
+    return None
+
+
+# --- Generic relay engine ---------------------------------------------------
+#
+# One implementation, driven entirely by PROTOCOLS above. There is
+# deliberately no protocol-specific code path here -- if it's not
+# expressible as (port, dest, group, is_query, is_reply), it doesn't
+# get relayed. This replaces what used to be two separate,
+# hand-duplicated handle_jellyfin()/handle_ssdp() functions.
+
+
+def join_multicast_group(sock, group, local_ip):
+    group_bytes = ip_str_to_bytes(group)
     iface_bytes = ip_str_to_bytes(local_ip)
     mreq = group_bytes + iface_bytes
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
 
 
-def switch_identity(sock, vlan_id):
+def switch_identity(sock, vlan_id, group):
     vlanrelay.set_next_vlan(vlan_id)
-    join_multicast_group(sock, IDENTITY_IP[vlan_id])
+    if group is not None:
+        join_multicast_group(sock, group, _IDENTITY_IP[vlan_id])
 
 
-def handle_ssdp(sock, pending, data, addr):
+def handle_protocol(proto, sock, pending, data, addr):
     src_ip, src_port = addr
     src_vlan = vlan_of(src_ip)
     if src_vlan is None:
         return
 
-    if data[:8] == b"M-SEARCH":
+    if proto["is_query"](data):
         target_vlan = other_vlan(src_vlan)
         pending[src_vlan] = (src_ip, src_port, time.ticks_ms())
-        switch_identity(sock, target_vlan)
-        sock.sendto(data, (SSDP_GROUP, SSDP_PORT))
-        print("ssdp: relayed M-SEARCH", src_ip, "-> VLAN", target_vlan)
+        switch_identity(sock, target_vlan, proto["group"])
+        sock.sendto(data, (proto["dest"], proto["port"]))
+        print(proto["name"], ": relayed query", src_ip, "-> VLAN", target_vlan)
 
-    elif data[:8] == b"HTTP/1.1":
+    elif proto["is_reply"](data):
         client_vlan = other_vlan(src_vlan)
         entry = pending[client_vlan]
         if entry is None:
@@ -140,19 +299,26 @@ def handle_ssdp(sock, pending, data, addr):
         if time.ticks_diff(time.ticks_ms(), ts) > PENDING_TIMEOUT_MS:
             pending[client_vlan] = None
             return
-        switch_identity(sock, client_vlan)
+        switch_identity(sock, client_vlan, proto["group"])
         sock.sendto(data, (client_ip, client_port))
-        print("ssdp: relayed reply ->", client_ip, ":", client_port)
+        print(proto["name"], ": relayed reply ->", client_ip, ":", client_port)
         pending[client_vlan] = None
 
     else:
-        log("ssdp: unhandled payload from", src_ip, len(data))
+        # Deliberately silent drop, not a fallback relay path. Only
+        # logged in DEBUG mode -- this is the "everything else is
+        # dropped" enforcement point for the allow-list above.
+        log(proto["name"], ": dropped non-matching payload from", src_ip,
+            "len=", len(data))
 
 
 # --- Main loop -------------------------------------------------------------
 
-def run(wdt=None):
+def run(lan=None, wdt=None):
     """
+    lan: the network.LAN() instance, already active(). Required if any
+    IDENTITIES entry uses "dhcp": True. If omitted and no entries need
+    DHCP, an inactive placeholder is fine.
     wdt: optional machine.WDT instance (see boot.py). If provided, fed
     once per loop iteration -- both after select() returns with data
     AND after it times out with none, so periods of total silence on
@@ -161,25 +327,34 @@ def run(wdt=None):
     all -- safe to use this way without risking an unexpected reset
     mid-debugging session.
     """
-    jf_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    jf_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    jf_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    jf_sock.bind(("0.0.0.0", JELLYFIN_PORT))
+    register_all_identities(lan, wdt)
 
-    ssdp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    ssdp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    ssdp_sock.bind(("0.0.0.0", SSDP_PORT))
-    try:
-        switch_identity(ssdp_sock, VLAN_KIDS)
-    except OSError as e:
-        print("ssdp: initial join skipped:", e)
+    # One socket + one pending-request table per PROTOCOLS entry --
+    # built generically, nothing hardcoded per-protocol here.
+    sock_by_proto = {}
+    pending_by_proto = {}
 
-    jf_pending = {VLAN_TRUSTED: None, VLAN_KIDS: None}
-    ssdp_pending = {VLAN_TRUSTED: None, VLAN_KIDS: None}
+    for proto in PROTOCOLS:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if proto["group"] is None:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind(("0.0.0.0", proto["port"]))
+        if proto["group"] is not None:
+            try:
+                switch_identity(s, _ALL_VLAN_IDS[-1], proto["group"])
+            except OSError as e:
+                print(proto["name"], ": initial join skipped:", e)
+        sock_by_proto[proto["name"]] = s
+        pending_by_proto[proto["name"]] = {vid: None for vid in _ALL_VLAN_IDS}
 
-    sockets = [jf_sock, ssdp_sock]
+    keepalive = arp_keepalive.ArpKeepalive(_ALL_VLAN_IDS)
 
-    print("combined_relay: running (jellyfin:7359, ssdp:1900)")
+    sockets = list(sock_by_proto.values())
+    sock_to_proto = {sock_by_proto[p["name"]]: p for p in PROTOCOLS}
+
+    print("combined_relay: running (", ", ".join(
+        p["name"] + ":" + str(p["port"]) for p in PROTOCOLS), ")")
 
     while True:
         try:
@@ -204,6 +379,13 @@ def run(wdt=None):
             # handling below) would fail to reach this point in time.
             wdt.feed()
 
+        # Non-blocking, cheap -- only actually does anything once per
+        # REANNOUNCE_INTERVAL_MS per identity. See arp_keepalive.py
+        # for why this keeps every registered VLAN's ARP/MAC-table
+        # entry alive without needing true simultaneous hardware
+        # presence.
+        keepalive.tick()
+
         for s in readable:
             try:
                 data, addr = s.recvfrom(2048)
@@ -214,11 +396,10 @@ def run(wdt=None):
                 print("combined_relay: unexpected recvfrom error:", e)
                 continue
 
+            proto = sock_to_proto[s]
             try:
-                if s is jf_sock:
-                    handle_jellyfin(jf_sock, jf_pending, data, addr)
-                elif s is ssdp_sock:
-                    handle_ssdp(ssdp_sock, ssdp_pending, data, addr)
+                handle_protocol(proto, s, pending_by_proto[proto["name"]],
+                    data, addr)
             except Exception as e:
                 # Same reasoning: one bad packet / one transient
                 # failure to relay should not take down the whole

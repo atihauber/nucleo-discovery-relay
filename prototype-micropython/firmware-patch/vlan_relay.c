@@ -35,81 +35,89 @@
 #include <stdbool.h>
 
 #include "vlan_relay.h"
+#include "config.h"
 
 /* MicroPython C API, needed for the vlanrelay.set_next_vlan() binding. */
 #include "py/obj.h"
 #include "py/runtime.h"
 
-/* Set to 1 to restore the full per-packet debug tracing used during
- * the original transmit-path investigation (see
- * PHASE1-VLANRELAY-MODULE-MILESTONE.md / relay-core-design.md).
- * Default OFF for normal/unattended operation -- printing on every
- * single packet is useful for debugging but wasteful (and slow, given
- * this goes out over a UART-speed USB CDC console) for real traffic
- * over a week-long run. */
-#ifndef DEBUG_PRINTS
-#define DEBUG_PRINTS 0
-#endif
-
-#if DEBUG_PRINTS
+#if VLAN_RELAY_DEBUG_PRINTS
 #define DBG_PRINTF(...) printf(__VA_ARGS__)
 #else
 #define DBG_PRINTF(...) do { } while (0)
 #endif
 
-/* Configure these to match the Omada trunk port config on Port 5.
- * See docs/vlan-hook-design.md and hardware/wiring-notes.md in the
- * project repo for the switch-side configuration these must match. */
-#define VLAN_ID_TRUSTED   9
-#define VLAN_ID_KIDS      237
+/* See docs/n-identity-generalization.md for the full design rationale
+ * of what follows -- this used to be a hardcoded 2-identity
+ * (Trusted/Kids) design; it's now a runtime-configurable table of up
+ * to VLAN_RELAY_MAX_IDENTITIES (see config.h), registered from Python
+ * via vlanrelay.register_identity(), no firmware rebuild needed to
+ * add a new VLAN. */
 
-/* Dual-MAC redesign: see docs/dual-mac-redesign.md for the full
- * rationale. Each VLAN identity gets its own consistent MAC, rather
- * than one MAC claiming two VLANs over time. */
-static const uint8_t MAC_TRUSTED[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0xA9};
-static const uint8_t MAC_KIDS[6]    = {0x02, 0x00, 0x00, 0x00, 0x00, 0xAD};
+typedef struct {
+    bool in_use;
+    int32_t vlan_id;
+    uint8_t mac[VLAN_RELAY_MAC_LEN];
+    ip4_addr_t ip, mask, gw;
+} identity_t;
 
-/* Each identity also needs its own consistent IP address -- lwIP's
- * ip4_input_accept() checks the netif's single configured IP address
- * directly, with no awareness of MAC at all (confirmed by reading
- * ip4.c during this investigation). Since network.LAN only supports
- * one IP address on the netif at a time, "dual identity" here means
- * atomically swapping VLAN tag + MAC + IP together on every
- * set_next_vlan() call, rather than truly simultaneous dual-IP.
- * Safe under this board's NO_SYS=1 synchronous execution model, same
- * reasoning as docs/python-c-bridge-design.md. */
-static ip4_addr_t ip_trusted, mask_trusted, gw_trusted;
-static ip4_addr_t ip_kids, mask_kids, gw_kids;
-static bool ips_initialized = false;
+static identity_t identities[VLAN_RELAY_MAX_IDENTITIES];
 
+/* Finds an existing entry for vlan_id, or the first free slot if none
+ * exists yet. Returns NULL only if the table is completely full and
+ * vlan_id isn't already registered. */
+static identity_t *
+find_or_alloc_identity(int32_t vlan_id) {
+    identity_t *free_slot = NULL;
+    for (int i = 0; i < VLAN_RELAY_MAX_IDENTITIES; i++) {
+        if (identities[i].in_use && identities[i].vlan_id == vlan_id) {
+            return &identities[i];
+        }
+        if (!identities[i].in_use && free_slot == NULL) {
+            free_slot = &identities[i];
+        }
+    }
+    return free_slot;
+}
+
+static identity_t *
+find_identity(int32_t vlan_id) {
+    for (int i = 0; i < VLAN_RELAY_MAX_IDENTITIES; i++) {
+        if (identities[i].in_use && identities[i].vlan_id == vlan_id) {
+            return &identities[i];
+        }
+    }
+    return NULL;
+}
+
+/* Applies an identity's MAC/IP/mask/gw to the netif. Does NOT touch
+ * the VLAN tag mailbox -- callers set that separately (see
+ * vlanrelay_set_next_vlan below), since the mailbox and the
+ * MAC/IP swap are conceptually two different things that happen to
+ * always be done together in this codebase so far. */
 static void
-init_identity_ips_once(void) {
-    if (ips_initialized) {
+apply_identity(identity_t *id) {
+    if (netif_default == NULL) {
         return;
     }
-    IP4_ADDR(&ip_trusted, 192, 0, 2, 150);
-    IP4_ADDR(&mask_trusted, 255, 255, 255, 0);
-    IP4_ADDR(&gw_trusted, 192, 0, 2, 1);
-    IP4_ADDR(&ip_kids, 198, 51, 100, 150);
-    IP4_ADDR(&mask_kids, 255, 255, 255, 0);
-    IP4_ADDR(&gw_kids, 198, 51, 100, 1);
-    ips_initialized = true;
+    memcpy(netif_default->hwaddr, id->mac, VLAN_RELAY_MAC_LEN);
+    netif_set_addr(netif_default, &id->ip, &id->mask, &id->gw);
 }
 
 /* Sentinel meaning "no VLAN has been explicitly set for the next
  * send" -- if vlan_relay_set is called while this is still the
- * sentinel, it means Python forgot to call set_next_vlan() before
- * sendto(). We fail loudly (send untagged, which the switch's
- * dead-end native VLAN will swallow) rather than silently reusing a
- * stale value from a previous, unrelated send. */
-#define VLAN_MAILBOX_UNSET  (-1)
-
-static int32_t next_vlan_mailbox = VLAN_MAILBOX_UNSET;
+ * sentinel (VLAN_RELAY_MAILBOX_UNSET, see config.h), it means Python
+ * forgot to call set_next_vlan() before sendto(). We fail loudly
+ * (send untagged, which the switch's dead-end native VLAN will
+ * swallow) rather than silently reusing a stale value from a
+ * previous, unrelated send. */
+static int32_t next_vlan_mailbox = VLAN_RELAY_MAILBOX_UNSET;
 
 /*
- * Accept only frames tagged for one of our two whitelisted VLANs.
- * Everything else -- including untagged frames, which land on the
- * dead-end native VLAN and never reach this hook at all -- is dropped.
+ * Accept only frames tagged for one of our registered identities'
+ * VLANs. Everything else -- including untagged frames, which land on
+ * the dead-end native VLAN and never reach this hook at all -- is
+ * dropped.
  */
 int
 vlan_relay_check(struct netif *netif, struct eth_hdr *ethhdr,
@@ -119,10 +127,7 @@ vlan_relay_check(struct netif *netif, struct eth_hdr *ethhdr,
 
     u16_t vlan_id = VLAN_ID(vlan);
 
-    if (vlan_id == VLAN_ID_TRUSTED || vlan_id == VLAN_ID_KIDS) {
-        return 1;
-    }
-    return 0;
+    return find_identity((int32_t)vlan_id) != NULL;
 }
 
 /*
@@ -160,7 +165,7 @@ vlan_relay_set(struct netif *netif, struct pbuf *p,
         (int)vlan_id, (int)p->tot_len, (unsigned int)eth_type,
         (int)PBUF_LINK_HLEN);
 
-    if (vlan_id == VLAN_ID_TRUSTED || vlan_id == VLAN_ID_KIDS) {
+    if (find_identity(vlan_id) != NULL) {
         return vlan_id; /* PCP=0, VID=vlan_id */
     }
 
@@ -174,30 +179,80 @@ vlan_relay_set(struct netif *netif, struct pbuf *p,
 /* MicroPython-callable binding: vlanrelay.set_next_vlan(vlan_id)     */
 /* ------------------------------------------------------------------ */
 
+/*
+ * vlanrelay.register_identity(vlan_id, mac, ip, netmask, gw)
+ *
+ * mac: 6-byte bytes object.
+ * ip, netmask, gw: 4-byte bytes objects (raw network-order bytes --
+ * Python already needs an IP-string-to-bytes helper for the SSDP
+ * multicast-join code, see combined_relay.py's ip_str_to_bytes(), so
+ * parsing is done there rather than duplicating a string parser here
+ * in C).
+ *
+ * Can be called again for an already-registered vlan_id to update its
+ * identity; registering a new vlan_id when the table is full raises
+ * RuntimeError.
+ */
+static mp_obj_t
+vlanrelay_register_identity(size_t n_args, const mp_obj_t *args) {
+    mp_int_t vlan_id = mp_obj_get_int(args[0]);
+
+    mp_buffer_info_t mac_buf, ip_buf, mask_buf, gw_buf;
+    mp_get_buffer_raise(args[1], &mac_buf, MP_BUFFER_READ);
+    mp_get_buffer_raise(args[2], &ip_buf, MP_BUFFER_READ);
+    mp_get_buffer_raise(args[3], &mask_buf, MP_BUFFER_READ);
+    mp_get_buffer_raise(args[4], &gw_buf, MP_BUFFER_READ);
+
+    if (mac_buf.len != VLAN_RELAY_MAC_LEN) {
+        mp_raise_ValueError(MP_ERROR_TEXT("mac must be 6 bytes"));
+    }
+    if (ip_buf.len != VLAN_RELAY_IPV4_LEN
+        || mask_buf.len != VLAN_RELAY_IPV4_LEN
+        || gw_buf.len != VLAN_RELAY_IPV4_LEN) {
+        mp_raise_ValueError(MP_ERROR_TEXT(
+            "ip/netmask/gw must each be 4 bytes"));
+    }
+
+    identity_t *id = find_or_alloc_identity((int32_t)vlan_id);
+    if (id == NULL) {
+        mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT(
+            "identity table full (VLAN_RELAY_MAX_IDENTITIES reached)"));
+    }
+
+    id->in_use = true;
+    id->vlan_id = (int32_t)vlan_id;
+    memcpy(id->mac, mac_buf.buf, VLAN_RELAY_MAC_LEN);
+    IP4_ADDR(&id->ip,
+        ((uint8_t *)ip_buf.buf)[0], ((uint8_t *)ip_buf.buf)[1],
+        ((uint8_t *)ip_buf.buf)[2], ((uint8_t *)ip_buf.buf)[3]);
+    IP4_ADDR(&id->mask,
+        ((uint8_t *)mask_buf.buf)[0], ((uint8_t *)mask_buf.buf)[1],
+        ((uint8_t *)mask_buf.buf)[2], ((uint8_t *)mask_buf.buf)[3]);
+    IP4_ADDR(&id->gw,
+        ((uint8_t *)gw_buf.buf)[0], ((uint8_t *)gw_buf.buf)[1],
+        ((uint8_t *)gw_buf.buf)[2], ((uint8_t *)gw_buf.buf)[3]);
+
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(vlanrelay_register_identity_obj,
+    5, 5, vlanrelay_register_identity);
+
+/* ------------------------------------------------------------------ */
+/* MicroPython-callable binding: vlanrelay.set_next_vlan(vlan_id)     */
+/* ------------------------------------------------------------------ */
+
 static mp_obj_t
 vlanrelay_set_next_vlan(mp_obj_t vlan_id_obj) {
     mp_int_t vlan_id = mp_obj_get_int(vlan_id_obj);
 
-    if (vlan_id != VLAN_ID_TRUSTED && vlan_id != VLAN_ID_KIDS) {
+    identity_t *id = find_identity((int32_t)vlan_id);
+    if (id == NULL) {
         mp_raise_ValueError(MP_ERROR_TEXT(
-            "vlan_id must be a whitelisted VLAN (see vlan_relay.c)"));
+            "vlan_id not registered -- call register_identity() first"));
     }
 
     next_vlan_mailbox = (int32_t)vlan_id;
-
-    /* Dual-MAC/dual-IP redesign: swap MAC and IP together so this
-     * send goes out under the identity consistently associated with
-     * this VLAN. See docs/dual-mac-redesign.md. */
-    if (netif_default != NULL) {
-        init_identity_ips_once();
-        const uint8_t *mac = (vlan_id == VLAN_ID_TRUSTED) ? MAC_TRUSTED : MAC_KIDS;
-        memcpy(netif_default->hwaddr, mac, 6);
-        if (vlan_id == VLAN_ID_TRUSTED) {
-            netif_set_addr(netif_default, &ip_trusted, &mask_trusted, &gw_trusted);
-        } else {
-            netif_set_addr(netif_default, &ip_kids, &mask_kids, &gw_kids);
-        }
-    }
+    apply_identity(id);
 
     return mp_const_none;
 }
@@ -218,19 +273,19 @@ static MP_DEFINE_CONST_FUN_OBJ_1(vlanrelay_set_next_vlan_obj,
  * PHASE1-VLANRELAY-MODULE-MILESTONE.md for the investigation that led
  * here.
  *
- * Call this explicitly, once, immediately after setting a static IP
- * via lan.ifconfig(), for whichever VLAN that IP actually belongs to.
- * This does NOT need to be called before every send -- unlike
- * set_next_vlan(), which is consumed per-packet, this is a one-shot
- * "announce myself" operation.
+ * Call this explicitly, once, immediately after registering (or
+ * re-registering) an identity. This does NOT need to be called before
+ * every send -- unlike set_next_vlan(), which is consumed per-packet,
+ * this is a one-shot "announce myself" operation.
  */
 static mp_obj_t
 vlanrelay_announce(mp_obj_t vlan_id_obj) {
     mp_int_t vlan_id = mp_obj_get_int(vlan_id_obj);
 
-    if (vlan_id != VLAN_ID_TRUSTED && vlan_id != VLAN_ID_KIDS) {
+    identity_t *id = find_identity((int32_t)vlan_id);
+    if (id == NULL) {
         mp_raise_ValueError(MP_ERROR_TEXT(
-            "vlan_id must be a whitelisted VLAN (see vlan_relay.c)"));
+            "vlan_id not registered -- call register_identity() first"));
     }
 
     if (netif_default == NULL) {
@@ -239,15 +294,7 @@ vlanrelay_announce(mp_obj_t vlan_id_obj) {
     }
 
     next_vlan_mailbox = (int32_t)vlan_id;
-
-    init_identity_ips_once();
-    const uint8_t *mac = (vlan_id == VLAN_ID_TRUSTED) ? MAC_TRUSTED : MAC_KIDS;
-    memcpy(netif_default->hwaddr, mac, 6);
-    if (vlan_id == VLAN_ID_TRUSTED) {
-        netif_set_addr(netif_default, &ip_trusted, &mask_trusted, &gw_trusted);
-    } else {
-        netif_set_addr(netif_default, &ip_kids, &mask_kids, &gw_kids);
-    }
+    apply_identity(id);
 
     err_t result = etharp_gratuitous(netif_default);
 
@@ -265,6 +312,8 @@ static MP_DEFINE_CONST_FUN_OBJ_1(vlanrelay_announce_obj, vlanrelay_announce);
 
 static const mp_rom_map_elem_t vlanrelay_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_vlanrelay) },
+    { MP_ROM_QSTR(MP_QSTR_register_identity),
+        MP_ROM_PTR(&vlanrelay_register_identity_obj) },
     { MP_ROM_QSTR(MP_QSTR_set_next_vlan),
         MP_ROM_PTR(&vlanrelay_set_next_vlan_obj) },
     { MP_ROM_QSTR(MP_QSTR_announce),

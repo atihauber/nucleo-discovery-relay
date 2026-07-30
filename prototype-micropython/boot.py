@@ -41,7 +41,7 @@ wdt = machine.WDT(timeout=8000)
 print("boot.py: interface active, watchdog armed, starting combined_relay")
 
 import combined_relay
-combined_relay.run(wdt=wdt)
+combined_relay.run(lan=lan, wdt=wdt)
 
 # combined_relay.run() is an infinite loop and should never return
 # under normal operation. If it ever does (e.g. an exception escaped

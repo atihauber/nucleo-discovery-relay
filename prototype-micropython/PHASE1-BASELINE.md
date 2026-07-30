@@ -71,3 +71,62 @@ being transmitted onto this port at all) before writing the
   `stlink-tools`, separate from the `dialout` group needed for
   `/dev/ttyACM0`. A `udevadm control --reload-rules && udevadm trigger`
   plus a physical USB replug was needed after installing the package.
+
+## Update 2026-07-17: N-identity, DHCP-based architecture confirmed working
+
+The relay was substantially reworked since initial completion:
+generalized from 2 hardcoded identities to a runtime-configurable
+N-identity table (`config.h`, `vlanrelay.register_identity()`),
+DHCP-sourced addresses instead of static IPs (fixing both the
+collision risk noted earlier and matching how a real network actually
+assigns addresses), an explicit `PROTOCOLS` allow-list replacing
+duplicated per-protocol handler functions, and an ARP keepalive
+mechanism keeping every registered identity's ARP/MAC-table entry
+fresh without needing true simultaneous hardware presence.
+
+Confirmed working end-to-end with this full stack, live, against real
+client traffic:
+```
+dhcp: VLAN 9 got 192.0.2.150
+dhcp: VLAN 237 got 198.51.100.105
+combined_relay: running ( jellyfin:7359, ssdp:1900 )
+jellyfin : relayed query 198.51.100.106 -> VLAN 9
+jellyfin : relayed reply -> 198.51.100.106 : 43866
+arp_keepalive: re-announced VLAN 9
+ssdp : relayed query 198.51.100.106 -> VLAN 9
+ssdp : relayed reply -> 198.51.100.106 : 40553
+```
+
+Notably: the ARP keepalive fired in the middle of live relay traffic
+with no disruption -- confirming the earlier theoretical concern about
+keepalive interrupting an in-flight wait wasn't actually a problem in
+practice for this traffic pattern (query+reply cycles complete fast
+enough, and/or the 60s keepalive interval is coarse enough, that a
+collision didn't manifest here) -- though the more robust TX
+job-queue design discussed in the architecture diagrams remains
+un-implemented and would eliminate this as a theoretical risk
+entirely, not just an empirically-unobserved one.
+
+Real bug found and fixed during this work: a second sequential DHCP
+negotiation on the same netif (for a different identity) silently
+returned 0.0.0.0 instead of a real lease or a clean timeout, traced to
+stale lwIP DHCP client state carrying over between negotiations. Fixed
+with an explicit `lan.active(False)` / `lan.active(True)` bounce
+before each identity's negotiation, with the fix's ordering relative
+to the MAC swap verified empirically (bounce must precede
+`set_next_vlan()`, not follow it, since re-activating the interface
+resets `hwaddr` to the hardware default).
+
+Also discovered and fixed: `boot.py` arming the watchdog before the
+(now multi-second, DHCP-negotiating) bootstrap phase caused a genuine
+crash-loop -- indistinguishable from random USB instability at first
+glance, confirmed via a repeating disconnect/reconnect pattern in
+`dmesg`. Fixed by threading `wdt.feed()` calls through the bootstrap
+phase, not just the main loop.
+
+Also discovered: `mpremote cp` stalls reliably on files above roughly
+10KB on this board/setup (confirmed reproducible, cause not fully
+diagnosed -- possibly a raw-paste flow-control edge case). Worked
+around with `sync_large_file.sh` (split into small chunks, `cp` each
+individually, reassemble on-device via pure flash I/O, verify final
+size matches).
