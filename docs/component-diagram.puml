@@ -1,0 +1,45 @@
+@startuml "Discovery Relay - Component Diagram"
+title Discovery Relay — Component Diagram
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam defaultFontSize 14
+
+package "Python (MicroPython)" as python_layer #E6D9F2 {
+  [boot.py] as boot
+  [combined_relay.py\n(main loop, PROTOCOLS\nallow-list, pending-request\ntracking)] as relay
+  [arp_keepalive.py] as keepalive
+}
+
+package "C firmware" as c_layer #D0F0E8 {
+  [vlan_relay.c\n(vlanrelay module +\nlwIP hooks)] as vlanc
+  [config.h\n(tunables)] as config
+}
+
+boot --> relay : imports, starts run(lan, wdt)
+relay --> keepalive : imports, ticks each loop
+relay --> vlanc : register_identity()\nset_next_vlan()\nannounce()
+keepalive --> vlanc : announce()
+vlanc --> config : #include
+
+note right of vlanc
+  Implements:
+  * LWIP_HOOK_VLAN_CHECK — RX filter,
+    accepts any registered VLAN
+  * LWIP_HOOK_VLAN_SET — TX tagging,
+    reads the sticky mailbox
+  * identity table (N VLANs,
+    runtime-registered)
+end note
+
+note bottom of relay
+  PROTOCOLS is the explicit,
+  centralized allow-list —
+  currently Jellyfin + SSDP only.
+  Nothing outside this table
+  is ever relayed.
+end note
+
+footer
+  Nucleo Discovery Relay | Architecture | Updated: 2026-07-17
+end footer
+@enduml

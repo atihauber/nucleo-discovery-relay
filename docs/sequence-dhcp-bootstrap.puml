@@ -1,0 +1,48 @@
+@startuml "Discovery Relay - DHCP Bootstrap Sequence"
+title Discovery Relay — Per-Identity DHCP Bootstrap
+skinparam sequenceMessageAlign center
+skinparam defaultFontSize 14
+
+participant "combined_relay.py" as py
+participant "vlanrelay (C)" as c
+participant "network.LAN()" as lan
+participant "lwIP DHCP client" as dhcp
+
+loop for each identity in IDENTITIES
+  py -> c : register_identity(vlan_id, mac,\nplaceholder 0.0.0.0)
+  note right : chicken-and-egg fix — tagging\nrequires prior registration,\nbut DHCP is how we GET the\nreal IP in the first place
+
+  py -> lan : active(False)
+  py -> lan : active(True)
+  note right
+    bounce clears stale lwIP DHCP
+    client state from the PREVIOUS
+    identity's negotiation — confirmed
+    via testing, not just theory.
+    Must happen BEFORE the identity
+    switch below, since active(True)
+    resets hwaddr to the hardware
+    default MAC.
+  end note
+
+  py -> c : set_next_vlan(vlan_id)
+  c -> c : apply MAC + placeholder IP + tag
+
+  py -> py : wdt.feed()
+  note right : fresh timeout budget\nbefore the blocking call
+
+  py -> lan : ifconfig('dhcp')
+  lan -> dhcp : negotiate (DORA)
+  dhcp --> lan : lease (real IP / mask / gw)
+  lan --> py : ifconfig() returns real values
+
+  py -> c : register_identity(vlan_id, mac,\nreal ip / mask / gw)
+  note right : updates the EXISTING\ntable entry in place —\nno new C code needed
+
+  py -> py : wdt.feed()
+end
+
+footer
+  Nucleo Discovery Relay | DHCP Bootstrap Sequence | Updated: 2026-07-17
+end footer
+@enduml

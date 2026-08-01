@@ -1,5 +1,14 @@
 # Building the VLAN-patched firmware
 
+**Version control note:** as of 2026-07-17, this project vendors a
+patched copy of the MicroPython source tree directly into this repo
+(`firmware/vendor/micropython/`), so a fresh clone of this repo alone
+is sufficient to build -- see `docs/vendoring.md` for why and how.
+Everything below still applies for the INITIAL clone-and-patch step
+(needed once, to produce the source that then gets vendored) --
+it's just no longer something you need to keep around separately
+afterward.
+
 ## Prerequisites
 
 Already confirmed working in Phase 1 baseline:

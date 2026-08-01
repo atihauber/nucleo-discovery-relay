@@ -1,0 +1,63 @@
+@startuml "Discovery Relay - IP4 Input Auto-Swap (Planned)"
+title Discovery Relay — RX Auto-Swap via LWIP_HOOK_IP4_INPUT (PLANNED, NOT YET IMPLEMENTED)
+skinparam sequenceMessageAlign center
+skinparam defaultFontSize 14
+
+participant "Ethernet\nDMA / driver" as eth
+participant "vlan_relay_check()\n(existing, implemented)" as vlancheck
+participant "ip4_input()" as ip4in
+participant "LWIP_HOOK_IP4_INPUT\n(NEW, planned)" as hook
+participant "identity table" as ids
+participant "ip4_input_accept()\n(existing lwIP code,\nunmodified)" as accept
+participant "UDP socket\n(Python)" as sock
+
+eth -> vlancheck : tagged frame arrives
+vlancheck -> vlancheck : VLAN in identity table?
+vlancheck -> ip4in : yes — pass through\n(already implemented today)
+
+ip4in -> hook : called with (pbuf, netif),\nBEFORE normal accept logic
+
+hook -> hook : peek IP header's\ndestination address\n(no full parse yet)
+hook -> ids : does dest match a\nREGISTERED identity?
+
+alt dest matches the CURRENT active identity
+  hook -> ip4in : return 0 (not consumed)
+  note right : nothing to do — already\ncorrect, normal path handles it
+else dest matches a DIFFERENT registered identity
+  hook -> hook : apply_identity(matching one)\n— swap MAC + IP to match
+  hook -> ip4in : return 0 (not consumed)
+  note right
+    packet now "arrives" under
+    an identity that matches its
+    own destination — normal
+    accept-check succeeds where
+    it would otherwise have
+    rejected this as foreign
+  end note
+else dest matches no registered identity
+  hook -> ip4in : return 0 (not consumed)
+  note right : falls through to normal\nlwIP behavior — likely\ndropped as "not for us"
+end
+
+ip4in -> accept : normal ip4_input_accept()\nruns, UNMODIFIED
+accept -> accept : dest == netif's CURRENT ip?\n(now true, thanks to the swap)
+accept -> sock : accepted, delivered normally\n(recvfrom() sees it)
+
+note over hook, ids
+  This is what would let the relay receive
+  UNICAST replies (SSDP, and any future
+  non-broadcast protocol) for ANY registered
+  identity, at any time — not just whichever
+  one happens to currently be active.
+  Broadcast (255.255.255.255) already works
+  today without this, since lwIP accepts it
+  unconditionally regardless of current netif
+  address (confirmed from ip4_addr_isbroadcast
+  source). This hook only matters for
+  multicast/unicast traffic.
+end note
+
+footer
+  Nucleo Discovery Relay | RX Auto-Swap (Planned) | Updated: 2026-07-17
+end footer
+@enduml

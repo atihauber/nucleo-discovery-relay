@@ -29,6 +29,7 @@
 #include "netif/ethernet.h"
 #include "lwip/etharp.h"
 #include "lwip/ip4_addr.h"
+#include "lwip/prot/ip4.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -102,6 +103,68 @@ apply_identity(identity_t *id) {
     }
     memcpy(netif_default->hwaddr, id->mac, VLAN_RELAY_MAC_LEN);
     netif_set_addr(netif_default, &id->ip, &id->mask, &id->gw);
+}
+
+/*
+ * LWIP_HOOK_IP4_INPUT implementation -- the RX auto-swap-on-arrival
+ * hook. See docs/sequence-ip4-input-autoswap-planned.puml for the
+ * design rationale (that file predates this implementation and should
+ * be treated as "now implemented" once this compiles and is verified
+ * working -- see this function's own status notes below).
+ *
+ * Called by lwIP's ip4_input() BEFORE its own accept-check
+ * (ip4_input_accept(), which only accepts a packet destined to the
+ * netif's CURRENT single IP address, or to 255.255.255.255
+ * unconditionally). This hook peeks at the packet's destination
+ * address; if it matches a DIFFERENT registered identity than the one
+ * currently active, it swaps to that identity right here, before
+ * returning control to ip4_input() -- so the normal, UNMODIFIED
+ * accept-check then succeeds, because the identity now genuinely
+ * matches.
+ *
+ * Always returns 0 (packet not "consumed" by this hook) -- normal
+ * ip4_input() processing continues either way, for every case
+ * (matched-and-swapped, already-current, or matched-nothing).
+ *
+ * STATUS: implemented per the design doc and lwIP source read during
+ * this project (struct ip_hdr's `dest` field, ip4_addr_eq() usage
+ * pattern -- both confirmed against real lwIP source, not guessed),
+ * but NOT YET BUILD-TESTED. The header path "lwip/prot/ip4.h" follows
+ * the same convention as "lwip/prot/ethernet.h", which DID work
+ * earlier in this project -- but that's an inference, not a
+ * confirmation for this specific header. First build attempt may
+ * surface a wrong include path or similar -- treat this the same way
+ * as every other patch in this project: build it, read the actual
+ * compiler error if any, fix from there. Do not trust this comment's
+ * claims over an actual build result.
+ */
+int
+vlan_relay_ip4_input_hook(struct pbuf *p, struct netif *inp) {
+    if (p->len < sizeof(struct ip_hdr)) {
+        return 0; /* too short to inspect; let normal processing
+                     handle/reject it as it would have anyway */
+    }
+
+    struct ip_hdr *iphdr = (struct ip_hdr *)p->payload;
+    ip4_addr_t dest;
+    dest.addr = iphdr->dest.addr;
+
+    if (ip4_addr_eq(&dest, netif_ip4_addr(inp))) {
+        return 0; /* already the correct identity, nothing to do */
+    }
+
+    for (int i = 0; i < VLAN_RELAY_MAX_IDENTITIES; i++) {
+        if (identities[i].in_use && ip4_addr_eq(&dest, &identities[i].ip)) {
+            apply_identity(&identities[i]);
+            DBG_PRINTF("ip4_input_hook: auto-swapped to VLAN %d "
+                "(dest matched a non-current registered identity)\n",
+                (int)identities[i].vlan_id);
+            break;
+        }
+    }
+
+    return 0; /* never consume -- normal ip4_input_accept() logic
+                 always runs next, unmodified */
 }
 
 /* Sentinel meaning "no VLAN has been explicitly set for the next

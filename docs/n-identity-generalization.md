@@ -75,10 +75,17 @@ decision, not just more code:
   work, but matches the project's existing "narrow allow-list, not a
   general bridge" philosophy from `protocol-notes.md`.
 
-**This needs to be a deliberate choice once there's an actual second
-media-serving VLAN to test against, not decided speculatively now.**
-The identity-layer generalization below doesn't block on this --
-it's a clean prerequisite either way.
+**RESOLVED (2026-07-18):** implemented as an explicit `QUERY_ROUTES`
+dict in `combined_relay.py` -- `{237: [9]}`, meaning Kids -> Trusted
+only. This was chosen over broadcast-to-all specifically because the
+symmetric alternative (any registered VLAN can query any other) was
+found to be the ACTUAL current behavior before this fix, and it was a
+real, unintended widening of the relay's surface -- a Trusted-VLAN
+device could trigger discovery queries into Kids VLAN, which serves no
+purpose for this project's actual goal and contradicts the project's
+own stated "allow-list, not general forwarding" principle. The
+explicit-routing-table option (the second option below) is what was
+built, not broadcast-to-all.
 
 ## Stage 1 (implemented): ARP/MAC-table keepalive
 

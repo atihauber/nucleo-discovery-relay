@@ -1,0 +1,44 @@
+@startuml "Discovery Relay - Query Reply Sequence"
+title Discovery Relay — Query / Reply Relay Sequence
+skinparam sequenceMessageAlign center
+skinparam defaultFontSize 14
+
+actor "Client\n(VLAN A)" as client
+participant "RX hook\n(vlan_relay_check)" as rx
+participant "Router\n(handle_protocol)" as router
+participant "TX\n(set_next_vlan)" as tx
+participant "Server\n(VLAN B)" as server
+
+client -> rx : broadcast/multicast query\n(tagged VLAN A)
+rx -> rx : accept — VLAN A is\na registered identity
+rx -> router : recvfrom() delivers packet
+router -> router : match against PROTOCOLS\n(is_query() == True)
+router -> router : pending[A] = (client_ip,\nclient_port, timestamp)
+router -> tx : set_next_vlan(B)
+tx -> tx : swap MAC + IP + tag\n(atomic, sticky mailbox)
+router -> server : sendto() query\n(tagged VLAN B)
+
+...time passes, server processes...
+
+server -> rx : reply (unicast,\ntagged VLAN B)
+rx -> router : recvfrom() delivers packet
+router -> router : match against PROTOCOLS\n(is_reply() == True)
+router -> router : look up pending[A]
+alt pending entry found and not expired
+  router -> tx : set_next_vlan(A)
+  tx -> tx : swap MAC + IP + tag
+  router -> client : sendto() reply\n(tagged VLAN A)
+else expired or no entry
+  router -> router : drop silently
+end
+
+note over router
+  pending[] entries expire after
+  PENDING_TIMEOUT_MS (5s) if no
+  reply arrives in time
+end note
+
+footer
+  Nucleo Discovery Relay | Query/Reply Sequence | Updated: 2026-07-17
+end footer
+@enduml

@@ -56,6 +56,30 @@ PLACEHOLDER_IP = b"\x00\x00\x00\x00"
 
 PENDING_TIMEOUT_MS = 5000
 
+# --- Query routing allow-list ------------------------------------------------
+#
+# Explicit control over WHICH DIRECTION a query is allowed to be
+# relayed. Without this, the relay would symmetrically forward a query
+# from ANY registered VLAN to the other -- meaning a Trusted-VLAN
+# device (or anything that compromises one) could trigger discovery
+# INTO Kids VLAN too, not just the intended direction (Kids devices
+# discovering Trusted's media server). That's a real, unnecessary
+# widening of the relay's surface, and contradicts this project's own
+# stated design principle (see docs/protocol-notes.md: "allow-list,
+# not general forwarding").
+#
+# Key: source VLAN. Value: list of VLANs a query from that source is
+# allowed to be relayed to. A query from a VLAN not listed here as a
+# key, or whose target isn't in that VLAN's allowed list, is dropped
+# -- not relayed anywhere, regardless of what PROTOCOLS would
+# otherwise match.
+QUERY_ROUTES = {
+    237: [9],   # Kids -> Trusted only. Trusted -> Kids is NOT allowed:
+                # nothing on Kids VLAN is meant to be discoverable
+                # FROM Trusted, and Trusted has no need to reach into
+                # Kids for anything this relay handles.
+}
+
 # --- Protocol allow-list -----------------------------------------------------
 #
 # This is the single, explicit, auditable list of what this relay is
@@ -246,15 +270,6 @@ def vlan_of(ip):
     return None
 
 
-def other_vlan(vlan):
-    # NOTE: only well-defined for exactly 2 registered identities --
-    # see the routing-policy note above IDENTITIES.
-    for vid in _ALL_VLAN_IDS:
-        if vid != vlan:
-            return vid
-    return None
-
-
 # --- Generic relay engine ---------------------------------------------------
 #
 # One implementation, driven entirely by PROTOCOLS above. There is
@@ -284,14 +299,31 @@ def handle_protocol(proto, sock, pending, data, addr):
         return
 
     if proto["is_query"](data):
-        target_vlan = other_vlan(src_vlan)
+        allowed_targets = QUERY_ROUTES.get(src_vlan, [])
+        if not allowed_targets:
+            log(proto["name"], ": dropped query from VLAN", src_vlan,
+                "-- no allowed route for this source VLAN")
+            return
+        target_vlan = allowed_targets[0]
         pending[src_vlan] = (src_ip, src_port, time.ticks_ms())
         switch_identity(sock, target_vlan, proto["group"])
         sock.sendto(data, (proto["dest"], proto["port"]))
         print(proto["name"], ": relayed query", src_ip, "-> VLAN", target_vlan)
 
     elif proto["is_reply"](data):
-        client_vlan = other_vlan(src_vlan)
+        # The reply's own source VLAN tells us which "target_vlan" this
+        # was relayed to a moment ago -- so client_vlan is whichever
+        # VLAN had a pending entry matching where this reply arrived
+        # FROM. Look across all pending entries whose relay target was
+        # src_vlan, rather than assuming a fixed "other" relationship
+        # (which no longer holds now that routing isn't symmetric).
+        client_vlan = None
+        for candidate_vlan, entry in pending.items():
+            if entry is not None and src_vlan in QUERY_ROUTES.get(candidate_vlan, []):
+                client_vlan = candidate_vlan
+                break
+        if client_vlan is None:
+            return
         entry = pending[client_vlan]
         if entry is None:
             return

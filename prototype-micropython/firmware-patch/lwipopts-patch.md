@@ -14,6 +14,8 @@ Insert before the line `#include "extmod/lwip-include/lwipopts_common.h"`:
     vlan_relay_check(netif, ethhdr, vlan)
 #define LWIP_HOOK_VLAN_SET(netif, p, src, dst, eth_type) \
     vlan_relay_set(netif, p, src, dst, eth_type)
+#define LWIP_HOOK_IP4_INPUT(pbuf, input_netif) \
+    vlan_relay_ip4_input_hook(pbuf, input_netif)
 // --- end VLAN relay project ---
 ```
 
@@ -36,6 +38,8 @@ Resulting file should look like:
     vlan_relay_check(netif, ethhdr, vlan)
 #define LWIP_HOOK_VLAN_SET(netif, p, src, dst, eth_type) \
     vlan_relay_set(netif, p, src, dst, eth_type)
+#define LWIP_HOOK_IP4_INPUT(pbuf, input_netif) \
+    vlan_relay_ip4_input_hook(pbuf, input_netif)
 // --- end VLAN relay project ---
 
 #if defined(STM32N6)
@@ -68,3 +72,18 @@ bytes when `LWIP_HOOK_VLAN_SET` is defined (accounts for the extra
 4-byte 802.1Q tag on outgoing packets). This happens automatically --
 no manual change needed, just noting it here so it's not a mystery if
 buffer-size-related behavior changes after this patch.
+
+## Note on LWIP_HOOK_IP4_INPUT (added 2026-07-17)
+
+This hook is what lets the relay receive unicast/multicast traffic for
+ANY registered identity, not just whichever one is currently active on
+the netif -- see `docs/sequence-ip4-input-autoswap-planned.puml` for
+the full design and `vlan_relay_ip4_input_hook()`'s own comments in
+`vlan_relay.c` for implementation notes. Broadcast traffic
+(255.255.255.255, e.g. Jellyfin's discovery protocol) already worked
+without this hook; it specifically closes the gap for SSDP's multicast
+replies and any future non-broadcast protocol.
+
+**Not yet build-tested as of this note being added** -- if the build
+fails on this specific include/hook, that's the first place to look,
+not the existing VLAN hooks (which were separately validated already).
