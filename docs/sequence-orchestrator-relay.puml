@@ -1,0 +1,59 @@
+@startuml "Discovery Relay - Orchestrator Query Reply Sequence (Planned)"
+title Discovery Relay — Orchestrator Query/Reply + DHCP Escalation (PLANNED, NOT YET IMPLEMENTED)
+skinparam sequenceMessageAlign center
+skinparam defaultFontSize 14
+
+actor "Client\n(VLAN A)" as client
+participant "RX filter\n(read-only)" as rx
+participant "Orchestrator\n(sole writer)" as orch
+participant "Server\n(VLAN B)" as server
+
+client -> rx : broadcast/multicast query
+rx -> rx : matches PROTOCOLS\n(no identity check)
+rx -> orch : enqueue: relay query\n(client_ip, client_port, target=B)
+
+orch -> orch : HOLD acquired for B
+orch -> orch : swap identity -> B\n(sole mutation point)
+orch -> orch : register expectation\n(reply from B, timeout=5s)
+orch -> server : sendto() query (tagged VLAN B)
+
+note over orch
+  orchestrator will NOT advance to
+  the next queued job until this
+  hold resolves (reply or timeout) —
+  this is what makes reception
+  reliable WITHOUT needing RX to
+  ever touch identity
+end note
+
+server -> rx : reply (unicast, tagged VLAN B)
+rx -> rx : content matches expected\nreply shape (read-only check)
+rx -> orch : report: expectation matched
+
+orch -> orch : swap identity -> A
+orch -> client : sendto() reply (tagged VLAN A)
+orch -> orch : CLEAR expectation, HOLD released
+orch -> orch : advance to next queued job
+
+== Meanwhile: DHCP renewal, normal case (T1) ==
+
+orch -> orch : dequeue: renew VLAN A lease
+note right : ordinary job, no preemption —\nhours of margin before T2/expiry
+orch -> orch : swap identity -> A, renew
+orch -> orch : advance to next queued job
+
+== DHCP renewal, ESCALATED case (T2 approaching, prior renewal failed) ==
+
+orch -> orch : STOP accepting new\ndiscovery jobs for this identity
+note right
+  in-flight jobs (already holding)
+  are allowed to finish — they're
+  short. NEW discovery jobs wait.
+end note
+orch -> orch : renewal becomes sole\npriority until resolved
+orch -> orch : resume normal operation\nonce renewed (or lease lost)
+
+footer
+  Nucleo Discovery Relay | Orchestrator Sequence (Planned) | Updated: 2026-07-18
+end footer
+@enduml

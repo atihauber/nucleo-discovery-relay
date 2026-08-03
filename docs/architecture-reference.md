@@ -74,9 +74,37 @@ separately, one layer up, by `ip4_input_accept()` checking the netif's
 single current IP address. Broadcast (`255.255.255.255`) bypasses that
 check unconditionally (confirmed from lwIP source); multicast and
 unicast do not. The `LWIP_HOOK_IP4_INPUT` auto-swap-on-arrival design
-(discussed in chat, diagrammed, not yet implemented) would close this
-gap by swapping identity reactively based on the incoming packet's
-destination, before the accept-check runs.
+(now implemented, see section 4a below) closes this gap.
+
+## 4a. `vlan_relay_ip4_input_hook()` -- RX auto-swap
+
+**What it does:** implements `LWIP_HOOK_IP4_INPUT`, firing before
+lwIP's own `ip4_input_accept()` check. Peeks at an incoming packet's
+destination address; if it matches a registered identity that isn't
+currently active, swaps to it (both MAC/IP *and* the mailbox -- see
+below) before returning control, so the normal accept-check then
+succeeds.
+
+**The bug this design almost had, and the invariant that fixes it:**
+every other caller that changes identity (`set_next_vlan()`,
+`announce()`) always changes the VLAN-tag mailbox and the MAC/IP
+together, atomically -- that pairing is what lets lwIP's autonomous
+background traffic (ARP replies, DHCP retries) trust the mailbox as
+"the current identity's VLAN tag" without needing to separately check
+MAC/IP. An early version of this hook called `apply_identity()`
+(changing MAC/IP) without also updating the mailbox -- meaning an
+RX-triggered swap could leave the board in an inconsistent state: MAC/IP
+correctly reflecting the new identity, but the mailbox still holding a
+stale VLAN ID from whatever was last explicitly set. Any autonomous
+reply lwIP sent immediately after (e.g. an ARP reply to whoever just
+triggered the swap) would then go out VLAN-tagged for the wrong
+network while carrying the right network's MAC/IP -- an internally
+inconsistent, broken frame. Fixed by having the hook update
+`next_vlan_mailbox` in the same place it calls `apply_identity()`,
+restoring the same atomic-pairing invariant every other caller
+maintains. Found via design review before being observed as a live
+bug -- worth remembering that "this hasn't caused a problem yet" and
+"this can't cause a problem" are different claims.
 
 ## 4. Transmit: `vlan_relay_set()` + `apply_identity()`
 

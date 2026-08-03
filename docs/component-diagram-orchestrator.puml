@@ -1,0 +1,49 @@
+@startuml "Discovery Relay - Orchestrator Architecture (Planned)"
+title Discovery Relay — Orchestrator Architecture (PLANNED, NOT YET IMPLEMENTED)
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam defaultFontSize 14
+
+package "RX (read-only)" as rx_layer #E6D9F2 {
+  [Protocol filter\n(PROTOCOLS table)] as rxfilter
+  [Expectation checker\n(read-only lookup)] as expcheck
+}
+
+package "Orchestrator" as orch_layer #D0F0E8 {
+  [Job queue consumer\n(sole identity writer)] as consumer
+  [Expectation table\n(sole owner)] as exptable
+}
+
+package "Job producers" as producers #FFE8CC {
+  [Discovery relay\n(query/reply)] as discovery
+  [ARP keepalive\n(job producer only)] as arpkeep
+  [DHCP renewal scheduler\n(T1 normal / T2 escalated)] as dhcprenew
+}
+
+rxfilter --> expcheck : matched packet
+expcheck --> consumer : "expectation found\n(read-only report)"
+
+discovery --> consumer : enqueue query job
+arpkeep --> consumer : enqueue reannounce job
+dhcprenew --> consumer : enqueue renewal job\n(normal or escalated)
+
+consumer --> exptable : setup / clear\n(ONLY writer)
+consumer --> consumer : owns netif identity\n(MAC + IP + VLAN tag)
+
+note bottom of consumer
+  Holds are never preemptable except
+  by the escalated DHCP-renewal case,
+  which refuses NEW discovery jobs
+  (does not interrupt an active hold).
+end note
+
+note as statusNote
+  Supersedes the RX auto-swap design
+  (docs/sequence-ip4-input-autoswap-planned.puml).
+  See docs/orchestrator-design.md for full rationale.
+end note
+
+footer
+  Nucleo Discovery Relay | Orchestrator Architecture (Planned) | Updated: 2026-07-18
+end footer
+@enduml

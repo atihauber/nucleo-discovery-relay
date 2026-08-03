@@ -156,6 +156,27 @@ vlan_relay_ip4_input_hook(struct pbuf *p, struct netif *inp) {
     for (int i = 0; i < VLAN_RELAY_MAX_IDENTITIES; i++) {
         if (identities[i].in_use && ip4_addr_eq(&dest, &identities[i].ip)) {
             apply_identity(&identities[i]);
+
+            /* CRITICAL: also update the mailbox, not just MAC/IP.
+             * Every OTHER caller that changes identity
+             * (set_next_vlan(), announce()) always changes the
+             * mailbox and MAC/IP together, atomically -- that
+             * invariant is what makes it safe for lwIP's autonomous
+             * background traffic (ARP replies, etc.) to trust the
+             * mailbox as "the current identity's VLAN tag."
+             *
+             * Without this line, an RX-triggered swap would change
+             * MAC/IP but leave a STALE mailbox value in place --
+             * meaning any autonomous reply lwIP sends immediately
+             * after accepting this packet (e.g. an ARP reply to
+             * whoever just sent it) would go out tagged for the
+             * WRONG VLAN while carrying the RIGHT identity's
+             * MAC/IP -- an internally inconsistent, broken frame.
+             * Found via design review, not yet observed as an actual
+             * bug in testing -- but the inconsistency is real and
+             * structural, not speculative. */
+            next_vlan_mailbox = identities[i].vlan_id;
+
             DBG_PRINTF("ip4_input_hook: auto-swapped to VLAN %d "
                 "(dest matched a non-current registered identity)\n",
                 (int)identities[i].vlan_id);

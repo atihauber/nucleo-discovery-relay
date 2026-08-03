@@ -1,5 +1,6 @@
 @startuml "Discovery Relay - IP4 Input Auto-Swap (Planned)"
-title Discovery Relay — RX Auto-Swap via LWIP_HOOK_IP4_INPUT (PLANNED, NOT YET IMPLEMENTED)
+title Discovery Relay — RX Auto-Swap via LWIP_HOOK_IP4_INPUT (SUPERSEDED — see docs/orchestrator-design.md)
+
 skinparam sequenceMessageAlign center
 skinparam defaultFontSize 14
 
@@ -10,6 +11,18 @@ participant "LWIP_HOOK_IP4_INPUT\n(NEW, planned)" as hook
 participant "identity table" as ids
 participant "ip4_input_accept()\n(existing lwIP code,\nunmodified)" as accept
 participant "UDP socket\n(Python)" as sock
+
+note over eth, sock
+  **SUPERSEDED 2026-07-18.** This design was implemented, and a real
+  bug was found and fixed in it (mailbox/MAC-IP desync — see
+  vlan_relay.c's history) — but the underlying approach (RX mutating
+  shared identity state) was judged structurally risky even after
+  that fix, since it makes RX a second writer alongside the TX path.
+  Replaced by the orchestrator design in docs/orchestrator-design.md,
+  where RX becomes a pure read-only filter and a single TX queue
+  consumer owns all identity mutation. Left here as a record of the
+  design process, not as current guidance.
+end note
 
 eth -> vlancheck : tagged frame arrives
 vlancheck -> vlancheck : VLAN in identity table?
