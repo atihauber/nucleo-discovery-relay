@@ -270,13 +270,250 @@ def vlan_of(ip):
     return None
 
 
-# --- Generic relay engine ---------------------------------------------------
+# --- Orchestrator -----------------------------------------------------------
 #
-# One implementation, driven entirely by PROTOCOLS above. There is
-# deliberately no protocol-specific code path here -- if it's not
-# expressible as (port, dest, group, is_query, is_reply), it doesn't
-# get relayed. This replaces what used to be two separate,
-# hand-duplicated handle_jellyfin()/handle_ssdp() functions.
+# Implements docs/orchestrator-design.md: single-writer principle for
+# netif identity and the reply-expectation ("hold") state. RX (see
+# handle_incoming below) NEVER calls vlanrelay.set_next_vlan() or
+# apply_identity() itself -- it only enqueues new work (queries,
+# via .enqueue()) or reports a potential reply match (via
+# .report_reply_match(), which is the Orchestrator's OWN method doing
+# its own mutation -- RX just triggers it, the same way a producer
+# triggers job execution by enqueueing).
+#
+# Why replies get immediate-check treatment instead of being queued
+# like everything else: a reply isn't new work to schedule -- it's the
+# resolution of work already in flight. If it had to wait its turn in
+# the normal queue, it could sit behind unrelated jobs while the hold
+# it's meant to resolve keeps timing out. So replies bypass the queue
+# and are checked directly against whatever hold is currently active.
+
+JOB_QUERY = "query"
+JOB_KEEPALIVE = "keepalive"
+JOB_DHCP_RENEW = "dhcp_renew"
+
+# Fixed, conservative DHCP renewal interval. NOTE: this is a
+# placeholder, not derived from the DHCP server's actual T1 (the
+# standard ~50% of lease lifetime) -- MicroPython's network.LAN/DHCP
+# client API was not confirmed to expose real lease-remaining-time
+# during this project's development, so a fixed interval well inside
+# ANY typical lease duration (commonly hours) is used instead. If this
+# board's actual lease duration is ever confirmed to be unusually
+# short, this constant needs revisiting.
+DHCP_RENEW_INTERVAL_MS = 30 * 60 * 1000  # 30 minutes
+
+# On a FAILED renewal attempt, retry much sooner (escalated tier) --
+# see Orchestrator._run_dhcp_renew_job().
+DHCP_RENEW_RETRY_MS = 60 * 1000  # 1 minute
+
+
+class Orchestrator:
+    def __init__(self, lan):
+        self.lan = lan
+        self.queue = []
+        self.hold = None  # dict describing the active hold, or None
+        self.dhcp_escalated = set()  # vlan_ids currently retrying urgently
+
+    def enqueue(self, job, priority=False):
+        if priority:
+            self.queue.insert(0, job)
+        else:
+            self.queue.append(job)
+
+    def report_reply_match(self, proto, src_vlan, data):
+        """
+        Called by RX when an incoming packet matches proto's is_reply()
+        pattern. Returns True if it was consumed (matched an active
+        hold), False otherwise (RX should treat it as unmatched/drop).
+        This IS the orchestrator's own mutation of its own hold state
+        -- RX never touches self.hold directly.
+        """
+        if self.hold is None:
+            return False
+        if self.hold["vlan"] != src_vlan:
+            return False
+        if self.hold["proto"] is not proto:
+            return False
+
+        client_vlan = self.hold["client_vlan"]
+        switch_identity(self.hold["sock"], client_vlan, proto["group"])
+        self.hold["sock"].sendto(data,
+            (self.hold["client_ip"], self.hold["client_port"]))
+        print(proto["name"], ": relayed reply ->",
+            self.hold["client_ip"], ":", self.hold["client_port"])
+        self.hold = None
+        return True
+
+    def tick(self, now):
+        if self.hold is not None:
+            if time.ticks_diff(now, self.hold["ts"]) > self.hold["timeout_ms"]:
+                log("orchestrator: hold on VLAN", self.hold["vlan"],
+                    "timed out, releasing")
+                self.hold = None
+            else:
+                return  # still holding -- do not advance the queue
+
+        if not self.queue:
+            return
+
+        job = self.queue.pop(0)
+        kind = job["kind"]
+        if kind == JOB_QUERY:
+            self._run_query_job(job, now)
+        elif kind == JOB_KEEPALIVE:
+            self._run_keepalive_job(job)
+        elif kind == JOB_DHCP_RENEW:
+            self._run_dhcp_renew_job(job, now)
+
+    def _run_query_job(self, job, now):
+        proto = job["proto"]
+        switch_identity(job["sock"], job["target_vlan"], proto["group"])
+        job["sock"].sendto(job["payload"], (proto["dest"], proto["port"]))
+        print(proto["name"], ": relayed query", job["client_ip"],
+            "-> VLAN", job["target_vlan"])
+        self.hold = {
+            "vlan": job["target_vlan"],
+            "client_vlan": job["client_vlan"],
+            "client_ip": job["client_ip"],
+            "client_port": job["client_port"],
+            "proto": proto,
+            "sock": job["sock"],
+            "ts": now,
+            "timeout_ms": PENDING_TIMEOUT_MS,
+        }
+
+    def _run_keepalive_job(self, job):
+        vlanrelay.announce(job["vlan_id"])
+        print("arp_keepalive: re-announced VLAN", job["vlan_id"])
+
+    def _run_dhcp_renew_job(self, job, now):
+        vlan_id = job["vlan_id"]
+        tier = job.get("tier", "normal")
+
+        if tier == "normal":
+            # Light path: lwIP's dhcp4 ipconfig setter calls dhcp_renew()
+            # directly if an address is already held (a fast, unicast
+            # REQUEST straight to the original server -- see
+            # extmod/network_lwip.c, confirmed by reading the actual
+            # source), rather than the full bounce+rediscover our
+            # original implementation always did. Confirmed against
+            # official MicroPython docs: AbstractNIC.ipconfig(dhcp4=True)
+            # is the real API.
+            #
+            # IMPORTANT: per the docs, "this method does not block and
+            # wait for an address to be obtained" -- unlike
+            # lan.ifconfig('dhcp'), which we've relied on all session
+            # for its blocking + OSError-on-failure behavior. This call
+            # gives NO synchronous success/failure signal. So we can't
+            # just try/except here the way the original heavy-path
+            # implementation did -- we schedule a separate verification
+            # job a short time later instead.
+            vlanrelay.set_next_vlan(vlan_id)
+            print("dhcp: requesting renewal for VLAN", vlan_id,
+                "(non-blocking)")
+            try:
+                self.lan.ipconfig(dhcp4=True)
+            except Exception as e:
+                # If even ISSUING the request fails outright, that's a
+                # clear, immediate signal -- skip straight to escalation
+                # rather than waiting for the verify step.
+                print("dhcp: renewal request itself failed for VLAN",
+                    vlan_id, "--", e)
+                self._escalate(vlan_id)
+                return
+
+            self.enqueue({
+                "kind": JOB_DHCP_RENEW,
+                "vlan_id": vlan_id,
+                "tier": "verify",
+            }, priority=True)
+
+        elif tier == "verify":
+            # NOT YET CONFIRMED against source which method actually
+            # exposes 'has_dhcp4' (status() vs ipconfig() as a getter --
+            # the network_lwip.c grep that found this QSTR didn't
+            # unambiguously show which function it belongs to). Treat
+            # this call itself as something to verify empirically before
+            # trusting it, same as everything else in this project.
+            try:
+                has_lease = self.lan.ipconfig("has_dhcp4")
+            except Exception as e:
+                print("dhcp: could not verify renewal for VLAN", vlan_id,
+                    "--", e, "-- falling back to heavy renewal path")
+                self._escalate(vlan_id)
+                return
+
+            if has_lease:
+                print("dhcp: VLAN", vlan_id, "renewal confirmed:",
+                    self.lan.ifconfig()[0])
+                self.dhcp_escalated.discard(vlan_id)
+            else:
+                print("dhcp: VLAN", vlan_id,
+                    "renewal NOT confirmed -- falling back to heavy path")
+                self._escalate(vlan_id)
+
+        elif tier == "heavy":
+            # Original, fully blocking implementation -- the guaranteed-
+            # correct fallback when the light path fails or can't be
+            # verified. Also still the right choice for the DHCP
+            # BOOTSTRAP case (see _resolve_identity_dhcp), which is
+            # cross-identity and genuinely needs the full interface
+            # bounce to clear stale lwIP state, not just a renewal.
+            print("dhcp: heavy renewal (full bounce) for VLAN", vlan_id,
+                "...")
+            try:
+                self.lan.active(False)
+                self.lan.active(True)
+                vlanrelay.set_next_vlan(vlan_id)
+                self.lan.ifconfig("dhcp")
+                real_ip = self.lan.ifconfig()[0]
+                print("dhcp: VLAN", vlan_id, "renewed (heavy):", real_ip)
+                self.dhcp_escalated.discard(vlan_id)
+            except OSError as e:
+                print("dhcp: heavy renewal FAILED for VLAN", vlan_id,
+                    "--", e, "-- will keep retrying at the escalated "
+                    "interval")
+                self.dhcp_escalated.add(vlan_id)
+                self.enqueue({
+                    "kind": JOB_DHCP_RENEW,
+                    "vlan_id": vlan_id,
+                    "tier": "heavy",
+                }, priority=True)
+
+    def _escalate(self, vlan_id):
+        print("dhcp: escalating VLAN", vlan_id, "-- refusing new "
+            "discovery jobs for this VLAN until it resolves")
+        self.dhcp_escalated.add(vlan_id)
+        self.enqueue({
+            "kind": JOB_DHCP_RENEW,
+            "vlan_id": vlan_id,
+            "tier": "heavy",
+        }, priority=True)
+
+
+class DhcpRenewScheduler:
+    """
+    Job producer only -- enqueues renewal jobs on the orchestrator's
+    queue, never touches identity or DHCP itself directly. Mirrors
+    ArpKeepalive's shape (see arp_keepalive.py).
+    """
+    def __init__(self, vlan_ids, orchestrator):
+        self.orchestrator = orchestrator
+        self._next_renew_at = {
+            vid: time.ticks_add(time.ticks_ms(), DHCP_RENEW_INTERVAL_MS)
+            for vid in vlan_ids
+        }
+
+    def tick(self):
+        now = time.ticks_ms()
+        for vlan_id, due_at in self._next_renew_at.items():
+            if vlan_id in self.orchestrator.dhcp_escalated:
+                continue  # already queued/retrying via the escalated path
+            if time.ticks_diff(now, due_at) >= 0:
+                self.orchestrator.enqueue(
+                    {"kind": JOB_DHCP_RENEW, "vlan_id": vlan_id})
+                self._next_renew_at[vlan_id] = time.ticks_add(
+                    now, DHCP_RENEW_INTERVAL_MS)
 
 
 def join_multicast_group(sock, group, local_ip):
@@ -292,7 +529,13 @@ def switch_identity(sock, vlan_id, group):
         join_multicast_group(sock, group, _IDENTITY_IP[vlan_id])
 
 
-def handle_protocol(proto, sock, pending, data, addr):
+def handle_incoming(proto, sock, data, addr, orch):
+    """
+    RX entry point. PURE READ-ONLY with respect to identity -- only
+    ever calls orch.enqueue() (new work) or orch.report_reply_match()
+    (delegates the actual mutation to the orchestrator's own method).
+    Never calls switch_identity()/vlanrelay.set_next_vlan() itself.
+    """
     src_ip, src_port = addr
     src_vlan = vlan_of(src_ip)
     if src_vlan is None:
@@ -305,41 +548,29 @@ def handle_protocol(proto, sock, pending, data, addr):
                 "-- no allowed route for this source VLAN")
             return
         target_vlan = allowed_targets[0]
-        pending[src_vlan] = (src_ip, src_port, time.ticks_ms())
-        switch_identity(sock, target_vlan, proto["group"])
-        sock.sendto(data, (proto["dest"], proto["port"]))
-        print(proto["name"], ": relayed query", src_ip, "-> VLAN", target_vlan)
+        if target_vlan in orch.dhcp_escalated:
+            log(proto["name"], ": dropped query -- VLAN", target_vlan,
+                "is in escalated DHCP renewal, not accepting new "
+                "discovery jobs until it resolves")
+            return
+        orch.enqueue({
+            "kind": JOB_QUERY,
+            "proto": proto,
+            "sock": sock,
+            "payload": data,
+            "client_vlan": src_vlan,
+            "client_ip": src_ip,
+            "client_port": src_port,
+            "target_vlan": target_vlan,
+        })
 
     elif proto["is_reply"](data):
-        # The reply's own source VLAN tells us which "target_vlan" this
-        # was relayed to a moment ago -- so client_vlan is whichever
-        # VLAN had a pending entry matching where this reply arrived
-        # FROM. Look across all pending entries whose relay target was
-        # src_vlan, rather than assuming a fixed "other" relationship
-        # (which no longer holds now that routing isn't symmetric).
-        client_vlan = None
-        for candidate_vlan, entry in pending.items():
-            if entry is not None and src_vlan in QUERY_ROUTES.get(candidate_vlan, []):
-                client_vlan = candidate_vlan
-                break
-        if client_vlan is None:
-            return
-        entry = pending[client_vlan]
-        if entry is None:
-            return
-        client_ip, client_port, ts = entry
-        if time.ticks_diff(time.ticks_ms(), ts) > PENDING_TIMEOUT_MS:
-            pending[client_vlan] = None
-            return
-        switch_identity(sock, client_vlan, proto["group"])
-        sock.sendto(data, (client_ip, client_port))
-        print(proto["name"], ": relayed reply ->", client_ip, ":", client_port)
-        pending[client_vlan] = None
+        matched = orch.report_reply_match(proto, src_vlan, data)
+        if not matched:
+            log(proto["name"], ": reply from", src_ip,
+                "did not match any active hold -- dropped")
 
     else:
-        # Deliberately silent drop, not a fallback relay path. Only
-        # logged in DEBUG mode -- this is the "everything else is
-        # dropped" enforcement point for the allow-list above.
         log(proto["name"], ": dropped non-matching payload from", src_ip,
             "len=", len(data))
 
@@ -361,10 +592,9 @@ def run(lan=None, wdt=None):
     """
     register_all_identities(lan, wdt)
 
-    # One socket + one pending-request table per PROTOCOLS entry --
-    # built generically, nothing hardcoded per-protocol here.
+    orch = Orchestrator(lan)
+
     sock_by_proto = {}
-    pending_by_proto = {}
 
     for proto in PROTOCOLS:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -378,9 +608,9 @@ def run(lan=None, wdt=None):
             except OSError as e:
                 print(proto["name"], ": initial join skipped:", e)
         sock_by_proto[proto["name"]] = s
-        pending_by_proto[proto["name"]] = {vid: None for vid in _ALL_VLAN_IDS}
 
-    keepalive = arp_keepalive.ArpKeepalive(_ALL_VLAN_IDS)
+    keepalive = arp_keepalive.ArpKeepalive(_ALL_VLAN_IDS, orch)
+    dhcp_scheduler = DhcpRenewScheduler(_ALL_VLAN_IDS, orch)
 
     sockets = list(sock_by_proto.values())
     sock_to_proto = {sock_by_proto[p["name"]]: p for p in PROTOCOLS}
@@ -411,12 +641,17 @@ def run(lan=None, wdt=None):
             # handling below) would fail to reach this point in time.
             wdt.feed()
 
-        # Non-blocking, cheap -- only actually does anything once per
-        # REANNOUNCE_INTERVAL_MS per identity. See arp_keepalive.py
-        # for why this keeps every registered VLAN's ARP/MAC-table
-        # entry alive without needing true simultaneous hardware
-        # presence.
+        # Non-blocking, cheap producers -- only actually enqueue work
+        # once per their own interval. Neither touches identity
+        # directly; both only call orch.enqueue().
         keepalive.tick()
+        dhcp_scheduler.tick()
+
+        # Drain at most one orchestrator job per loop iteration --
+        # keeps each iteration bounded and responsive to incoming
+        # sockets, rather than potentially draining a large backlog
+        # before ever checking select() again.
+        orch.tick(time.ticks_ms())
 
         for s in readable:
             try:
@@ -430,10 +665,16 @@ def run(lan=None, wdt=None):
 
             proto = sock_to_proto[s]
             try:
-                handle_protocol(proto, s, pending_by_proto[proto["name"]],
-                    data, addr)
+                handle_incoming(proto, s, data, addr, orch)
             except Exception as e:
                 # Same reasoning: one bad packet / one transient
                 # failure to relay should not take down the whole
                 # relay for the rest of an unattended week.
                 print("combined_relay: handler error:", e)
+
+        # Tick again after processing this iteration's incoming
+        # packets -- without this, a query job enqueued just above
+        # would sit until the NEXT select() cycle before actually
+        # being sent, adding unnecessary latency to every relayed
+        # query.
+        orch.tick(time.ticks_ms())

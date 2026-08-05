@@ -91,102 +91,77 @@ find_identity(int32_t vlan_id) {
     return NULL;
 }
 
+/* Needed for raise_irq_pri()/restore_irq_pri() -- see the critical
+ * section in apply_identity() below. */
+#include "irq.h"
+
 /* Applies an identity's MAC/IP/mask/gw to the netif. Does NOT touch
  * the VLAN tag mailbox -- callers set that separately (see
  * vlanrelay_set_next_vlan below), since the mailbox and the
  * MAC/IP swap are conceptually two different things that happen to
- * always be done together in this codebase so far. */
+ * always be done together in this codebase so far.
+ *
+ * IRQ-SAFETY (added 2026-07-18, see docs/orchestrator-design.md's
+ * "CRITICAL CORRECTION" section for the full investigation that led
+ * here): this board's ETH_IRQHandler calls netif->input() -- and
+ * therefore our own hooks -- SYNCHRONOUSLY, confirmed by reading the
+ * real vendored eth.c. Separately, DHCP's periodic renewal timer
+ * (sys_check_timeouts()) is dispatched via PendSV, a DIFFERENT
+ * interrupt source than Ethernet's. Either one firing mid-write here
+ * (between the MAC memcpy and netif_set_addr()'s IP/mask/gw writes)
+ * could let a hook observe a torn, partially-updated netif -- MAC
+ * already changed, IP not yet, or vice versa -- leading to an
+ * incorrect accept/reject decision on whatever frame happens to
+ * arrive in that exact window.
+ *
+ * raise_irq_pri(1) masks every interrupt with NVIC priority 1 or
+ * worse (numerically higher = less urgent) via BASEPRI, which covers
+ * BOTH Ethernet's RX interrupt and PendSV (PendSV is explicitly
+ * configured as the LOWEST priority in this port, see
+ * IRQ_PRI_PENDSV in irq.h) -- regardless of Ethernet's own exact
+ * configured priority number, since priority 1 is the most inclusive
+ * valid argument this function accepts. SysTick (priority 0) is
+ * deliberately left unmasked, so mp_hal_ticks_ms() (which
+ * arp_keepalive.py's timing depends on) doesn't drift during this
+ * short critical section.
+ *
+ * This is the same raise_irq_pri()/restore_irq_pri() pattern already
+ * used elsewhere in this port for similar short critical sections
+ * (see irq.h's own comments referencing flash/storage cache
+ * flushing) -- not a new or unusual technique for this codebase. */
 static void
 apply_identity(identity_t *id) {
     if (netif_default == NULL) {
         return;
     }
+    uint32_t irq_state = raise_irq_pri(1);
     memcpy(netif_default->hwaddr, id->mac, VLAN_RELAY_MAC_LEN);
     netif_set_addr(netif_default, &id->ip, &id->mask, &id->gw);
+    restore_irq_pri(irq_state);
 }
 
 /*
- * LWIP_HOOK_IP4_INPUT implementation -- the RX auto-swap-on-arrival
- * hook. See docs/sequence-ip4-input-autoswap-planned.puml for the
- * design rationale (that file predates this implementation and should
- * be treated as "now implemented" once this compiles and is verified
- * working -- see this function's own status notes below).
+ * REVERTED 2026-07-18 (see docs/orchestrator-design.md).
  *
- * Called by lwIP's ip4_input() BEFORE its own accept-check
- * (ip4_input_accept(), which only accepts a packet destined to the
- * netif's CURRENT single IP address, or to 255.255.255.255
- * unconditionally). This hook peeks at the packet's destination
- * address; if it matches a DIFFERENT registered identity than the one
- * currently active, it swaps to that identity right here, before
- * returning control to ip4_input() -- so the normal, UNMODIFIED
- * accept-check then succeeds, because the identity now genuinely
- * matches.
+ * This used to hold vlan_relay_ip4_input_hook(), an RX-side identity
+ * auto-swap triggered by LWIP_HOOK_IP4_INPUT. It worked, and a real
+ * bug in it was found and fixed (mailbox/MAC-IP desync) -- but the
+ * underlying approach (RX mutating shared identity state) was judged
+ * structurally risky even after that fix: it made RX a second writer
+ * alongside the TX path, when every other part of this codebase
+ * assumes exactly one writer.
  *
- * Always returns 0 (packet not "consumed" by this hook) -- normal
- * ip4_input() processing continues either way, for every case
- * (matched-and-swapped, already-current, or matched-nothing).
+ * Replaced by the orchestrator design: RX is now a pure read-only
+ * filter (see combined_relay.py), and a single TX queue consumer
+ * (the orchestrator) owns all identity mutation, including holding
+ * an identity for as long as a reply is expected against it -- which
+ * makes the unmodified, stock ip4_input_accept() succeed naturally,
+ * with no swap needed at receive time.
  *
- * STATUS: implemented per the design doc and lwIP source read during
- * this project (struct ip_hdr's `dest` field, ip4_addr_eq() usage
- * pattern -- both confirmed against real lwIP source, not guessed),
- * but NOT YET BUILD-TESTED. The header path "lwip/prot/ip4.h" follows
- * the same convention as "lwip/prot/ethernet.h", which DID work
- * earlier in this project -- but that's an inference, not a
- * confirmation for this specific header. First build attempt may
- * surface a wrong include path or similar -- treat this the same way
- * as every other patch in this project: build it, read the actual
- * compiler error if any, fix from there. Do not trust this comment's
- * claims over an actual build result.
+ * The LWIP_HOOK_IP4_INPUT registration in lwipopts.h has also been
+ * removed (see firmware-patch/lwipopts-patch.md) -- this hook is no
+ * longer registered with lwIP at all, not just emptied out.
  */
-int
-vlan_relay_ip4_input_hook(struct pbuf *p, struct netif *inp) {
-    if (p->len < sizeof(struct ip_hdr)) {
-        return 0; /* too short to inspect; let normal processing
-                     handle/reject it as it would have anyway */
-    }
-
-    struct ip_hdr *iphdr = (struct ip_hdr *)p->payload;
-    ip4_addr_t dest;
-    dest.addr = iphdr->dest.addr;
-
-    if (ip4_addr_eq(&dest, netif_ip4_addr(inp))) {
-        return 0; /* already the correct identity, nothing to do */
-    }
-
-    for (int i = 0; i < VLAN_RELAY_MAX_IDENTITIES; i++) {
-        if (identities[i].in_use && ip4_addr_eq(&dest, &identities[i].ip)) {
-            apply_identity(&identities[i]);
-
-            /* CRITICAL: also update the mailbox, not just MAC/IP.
-             * Every OTHER caller that changes identity
-             * (set_next_vlan(), announce()) always changes the
-             * mailbox and MAC/IP together, atomically -- that
-             * invariant is what makes it safe for lwIP's autonomous
-             * background traffic (ARP replies, etc.) to trust the
-             * mailbox as "the current identity's VLAN tag."
-             *
-             * Without this line, an RX-triggered swap would change
-             * MAC/IP but leave a STALE mailbox value in place --
-             * meaning any autonomous reply lwIP sends immediately
-             * after accepting this packet (e.g. an ARP reply to
-             * whoever just sent it) would go out tagged for the
-             * WRONG VLAN while carrying the RIGHT identity's
-             * MAC/IP -- an internally inconsistent, broken frame.
-             * Found via design review, not yet observed as an actual
-             * bug in testing -- but the inconsistency is real and
-             * structural, not speculative. */
-            next_vlan_mailbox = identities[i].vlan_id;
-
-            DBG_PRINTF("ip4_input_hook: auto-swapped to VLAN %d "
-                "(dest matched a non-current registered identity)\n",
-                (int)identities[i].vlan_id);
-            break;
-        }
-    }
-
-    return 0; /* never consume -- normal ip4_input_accept() logic
-                 always runs next, unmodified */
-}
 
 /* Sentinel meaning "no VLAN has been explicitly set for the next
  * send" -- if vlan_relay_set is called while this is still the

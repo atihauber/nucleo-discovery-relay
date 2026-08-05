@@ -1,5 +1,12 @@
 # lwipopts.h patch
 
+**REVISION NOTE (2026-07-18):** the `LWIP_HOOK_IP4_INPUT` line
+previously in this patch has been REMOVED, not just had its C function
+emptied out -- see `docs/orchestrator-design.md`. If you applied an
+earlier version of this patch with that line present, remove it from
+your `lwipopts.h` too; leaving a stale `#define` pointing at a
+function that no longer exists will fail to compile.
+
 Apply this to `ports/stm32/lwip_inc/lwipopts.h` in the MicroPython
 source tree (NOT the shared `extmod/lwip-include/lwipopts_common.h` --
 that file is shared across all ports and should stay untouched).
@@ -14,8 +21,6 @@ Insert before the line `#include "extmod/lwip-include/lwipopts_common.h"`:
     vlan_relay_check(netif, ethhdr, vlan)
 #define LWIP_HOOK_VLAN_SET(netif, p, src, dst, eth_type) \
     vlan_relay_set(netif, p, src, dst, eth_type)
-#define LWIP_HOOK_IP4_INPUT(pbuf, input_netif) \
-    vlan_relay_ip4_input_hook(pbuf, input_netif)
 // --- end VLAN relay project ---
 ```
 
@@ -38,8 +43,6 @@ Resulting file should look like:
     vlan_relay_check(netif, ethhdr, vlan)
 #define LWIP_HOOK_VLAN_SET(netif, p, src, dst, eth_type) \
     vlan_relay_set(netif, p, src, dst, eth_type)
-#define LWIP_HOOK_IP4_INPUT(pbuf, input_netif) \
-    vlan_relay_ip4_input_hook(pbuf, input_netif)
 // --- end VLAN relay project ---
 
 #if defined(STM32N6)

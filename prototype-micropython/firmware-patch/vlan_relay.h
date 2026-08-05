@@ -33,6 +33,4 @@ s32_t vlan_relay_set(struct netif *netif, struct pbuf *p,
     const struct eth_addr *src, const struct eth_addr *dst,
     u16_t eth_type);
 
-int vlan_relay_ip4_input_hook(struct pbuf *p, struct netif *inp);
-
 #endif // VLAN_RELAY_H
