@@ -177,14 +177,55 @@ specifically: no RX interrupt may observe the netif mid-mutation,
 partially updated. In MicroPython terms, this likely means wrapping
 the actual field writes in `machine.disable_irq()` /
 `machine.enable_irq()` (or whatever this port's equivalent primitive
-is -- NOT YET CONFIRMED, needs the same direct-source-verification
-treatment as everything else in this section before being trusted).
+is), or -- preferably, given the concern about masking ALL interrupts
+globally (including USB) -- masking ONLY the Ethernet interrupt
+specifically (`NVIC_DisableIRQ(ETH_IRQn)`/`NVIC_EnableIRQ(ETH_IRQn)`),
+done inside `apply_identity()` itself in C rather than wrapping the
+whole Python-level orchestrator step, to keep the blast radius limited
+to exactly the thing that's actually unsafe.
 
 This is now a **hard requirement for the implementation**, not an
 optional hardening pass -- found specifically because "let's verify
 against the real source instead of trusting the earlier reasoning" was
 followed through on, rather than accepting a plausible-sounding
 cooperative-safety argument a second time.
+
+### Confirmed cost of the critical section (verified against real vendored source, 2026-07-18)
+
+Traced `apply_identity()` -> `netif_set_addr()` -> its actual body in
+`lib/lwip/src/core/netif.c`, line by line, rather than assuming a cost:
+
+- `netif_invoke_ext_callback()` -- confirmed CHEAP. It's a
+  `while (callback != NULL)` loop over registered ext-callbacks; this
+  project never registers any, so the loop body never executes. A
+  single null-check, effectively free.
+- `netif_do_set_ipaddr()` (and equivalent netmask/gw helpers) -- NOT
+  just field writes. Also performs four MIB2/SNMP bookkeeping calls
+  (`mib2_remove_ip4`, `mib2_remove_route_ip4`, `mib2_add_ip4`,
+  `mib2_add_route_ip4`) and calls `netif_do_ip_addr_changed()`.
+- `netif_do_ip_addr_changed()` -- calls into `tcp_netif_ip_addr_changed()`,
+  `udp_netif_ip_addr_changed()`, and `raw_netif_ip_addr_changed()`,
+  each of which walks that protocol's list of ACTIVE PCBs (open
+  sockets) checking whether any are bound to the address being
+  changed.
+
+**This means the critical section's cost is proportional to the
+number of active TCP/UDP/RAW sockets at the moment of the identity
+swap -- NOT a fixed, small constant.** For this project's current
+usage (a small, fixed number of UDP sockets -- Jellyfin, SSDP, maybe
+one or two transient ones), that list is short, so the actual
+IRQ-disabled window is very likely still brief in absolute terms. But
+this is a **scaling risk to keep in mind, not a settled fact for all
+future versions of this project** -- if socket usage grows later
+without revisiting this specific finding, the IRQ-disabled window
+would grow proportionally, and dropped-frame symptoms could appear
+with no obvious connection to "we added a new socket somewhere."
+
+**Practical implication for implementation:** worth adding an explicit
+assertion or comment at the `apply_identity()` call site noting the
+current expected PCB count, so a future change that meaningfully
+increases open-socket count gets flagged as "revisit the IRQ-disabled
+duration assumption," rather than silently degrading.
 
 ## What this replaces
 
@@ -212,12 +253,58 @@ When implemented, this design requires:
    exist in any version of the code so far, including the reverted
    auto-swap hook. This is a new requirement discovered specifically
    during this design review, not carried over from anything
-   previously built. The exact MicroPython primitive to use
-   (`machine.disable_irq()`/`enable_irq()` or a port-specific
-   equivalent) has not yet been confirmed against source and should be
-   verified the same way everything else in this document was, before
-   being trusted.
+   previously built. The exact MicroPython/C primitive to use has been
+   narrowed down (likely NVIC_DisableIRQ/EnableIRQ on ETH_IRQn
+   specifically, done in C) but not yet confirmed against source or
+   tested.
 
 See `docs/sequence-ip4-input-autoswap-planned.puml` for the design this
 supersedes (left in place, marked superseded, not deleted -- it's real
 work that happened and taught real lessons, worth keeping as history).
+
+## Scope decision (2026-07-19): true concurrency requires multi-netif, not a workaround
+
+After implementing the orchestrator design above, an attempt was made
+to relax its single-in-flight-request limitation for the common case
+where multiple simultaneous requests share the same target VLAN (e.g.
+several Kids-VLAN clients all querying Trusted at once) -- reasoning
+that since no identity SWAP would be needed between same-route
+requests, they shouldn't need to queue behind each other.
+
+This surfaced a genuine, structural conflict rather than a solvable
+edge case: **delivering a completed reply requires swapping to the
+client's VLAN, which conflicts with a second request still waiting to
+RECEIVE its own reply under the current VLAN** -- both operations
+compete for the same single-identity-at-a-time resource, even when
+both requests nominally target the same route. The only two resolutions
+found (batch delivery, holding ready replies until all pending
+same-route requests resolve; or a brief "flicker" swap-and-swap-back,
+accepting a small non-zero window where an incoming reply could be
+missed) each broke a property this project has otherwise held
+absolutely: either genuine responsiveness, or the structurally
+race-free guarantee everything else in this design was built around.
+
+**This is the third time a workaround for the single-netif constraint
+has reintroduced the same underlying race in a new location**: the RX
+auto-swap hook (reverted), the initial per-VLAN pending-table design
+(replaced by the orchestrator), and now the same-route-concurrency
+idea. Each time, the fix worked around ONE symptom of "there is only
+one identity, ever, on one netif" without removing the constraint
+itself -- and each time, that constraint resurfaced somewhere else.
+
+**Conclusion: true concurrent handling of multiple in-flight requests
+requires the dual/multi-netif architecture** discussed early in this
+project (separate `netif` structs per VLAN, genuinely live
+simultaneously, with RX-side dispatch routing each incoming frame to
+the correct one based on its VLAN tag) -- not a workaround within the
+current single-netif design. This was originally scoped as a bigger,
+deferred project; this session's experience confirms that scoping was
+correct, now with concrete evidence for *why*, rather than a
+speculative complexity estimate.
+
+**For the current single-netif orchestrator**, single-in-flight-request
+remains a known, accepted limitation, not a bug -- documented here as
+a deliberate scope boundary. It is not expected to matter for this
+project's actual usage pattern (a household's occasional discovery
+queries, not sustained concurrent load), and is not blocking
+deployment.
