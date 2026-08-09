@@ -1,25 +1,32 @@
 """
 Auto-start the combined discovery relay on every boot/reset.
+NO WATCHDOG -- deliberately deferred, see PROJECT-SUSPENDED.md.
 
 MicroPython runs boot.py automatically before dropping to the REPL.
-This brings the interface up and starts the relay loop unattended --
-required for the relay to self-recover from a power cycle or reset
-without a human physically reconnecting a REPL session.
+This brings the interface up and starts the relay loop unattended, so
+it self-recovers from a power cycle or physical reset without a human
+needing to reconnect a REPL session and type commands manually.
 
-WATCHDOG NOTE: this enables machine.WDT, a hardware watchdog that
-force-resets the MCU if not "fed" periodically. On STM32 this CANNOT
-be stopped once started -- only a full reset clears it. This is
-intentional for unattended operation (nothing can accidentally disable
-the safety net), but means: never run this boot.py path while you
-intend to sit at the REPL debugging interactively for a while, since
-the board will force-reset out from under you if you stop feeding it.
-For interactive testing, import and call combined_relay.run() directly
-instead, without going through boot.py/the watchdog at all.
+WHY NO WATCHDOG (see PROJECT-SUSPENDED.md for the full reasoning): a
+watchdog that silently resets the board hides the evidence needed to
+debug real issues -- exactly the problem that made the original
+bootstrap-starves-the-watchdog crash-loop bug so confusing to diagnose
+earlier in this project. The `heavy` DHCP renewal path
+(combined_relay.py's Orchestrator._run_dhcp_renew_job) can legitimately
+block for longer than was safe to guess a watchdog timeout for without
+real deployment data. Re-add the watchdog deliberately, with a timeout
+chosen from ACTUAL observed DHCP renewal timing during this deployment
+period, not from worst-case theoretical numbers -- see
+docs/orchestrator-design.md's DHCP timing discussion for context.
+
+For a watchdog-enabled version, see the project's git history (the
+prior `boot.py` that armed `machine.WDT(timeout=8000)`) -- do not just
+restore it as-is without first working out the `heavy`-path timing
+question properly.
 """
 
 import network
 import time
-import machine
 
 lan = network.LAN()
 lan.active(True)
@@ -29,27 +36,12 @@ lan.active(True)
 # would just queue/retry), but avoids noisy early failures in the log.
 time.sleep(2)
 
-# Watchdog: 8 second timeout. combined_relay.py's select() call already
-# has a 5 second timeout built in, so under normal operation (traffic
-# or not) the loop passes through at least once every 5 seconds,
-# comfortably feeding an 8 second watchdog with margin. If the MCU
-# truly hangs (or an exception somehow escapes combined_relay's own
-# broad catches), nothing feeds this and the board force-resets,
-# self-recovering without a human needing to notice or intervene.
-wdt = machine.WDT(timeout=8000)
-
-print("boot.py: interface active, watchdog armed, starting combined_relay")
+print("boot.py: interface active (no watchdog), starting combined_relay")
 
 import combined_relay
-combined_relay.run(lan=lan, wdt=wdt)
+combined_relay.run(lan=lan, wdt=None)
 
 # combined_relay.run() is an infinite loop and should never return
-# under normal operation. If it ever does (e.g. an exception escaped
-# the loop's own broad catches, which shouldn't happen given how
-# run() is written, but just in case), print clearly rather than
-# silently drop to a REPL that nobody's watching during an unattended
-# week-long run. Note: once run() actually returns, nothing is feeding
-# the watchdog anymore either, so the board will force-reset shortly
-# after this point regardless -- which is the correct behavior here.
+# under normal operation. If it ever does, print clearly rather than
+# silently drop to a REPL that nobody's watching.
 print("boot.py: combined_relay.run() returned unexpectedly -- relay stopped")
-

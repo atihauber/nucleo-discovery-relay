@@ -76,17 +76,25 @@ bytes when `LWIP_HOOK_VLAN_SET` is defined (accounts for the extra
 no manual change needed, just noting it here so it's not a mystery if
 buffer-size-related behavior changes after this patch.
 
-## Note on LWIP_HOOK_IP4_INPUT (added 2026-07-17)
+## Note on LWIP_HOOK_IP4_INPUT (added 2026-07-17, REVERTED 2026-07-18)
 
-This hook is what lets the relay receive unicast/multicast traffic for
-ANY registered identity, not just whichever one is currently active on
-the netif -- see `docs/sequence-ip4-input-autoswap-planned.puml` for
-the full design and `vlan_relay_ip4_input_hook()`'s own comments in
-`vlan_relay.c` for implementation notes. Broadcast traffic
-(255.255.255.255, e.g. Jellyfin's discovery protocol) already worked
-without this hook; it specifically closes the gap for SSDP's multicast
-replies and any future non-broadcast protocol.
+This hook briefly existed to let the relay receive unicast/multicast
+traffic for ANY registered identity, not just whichever one was
+currently active on the netif. It was implemented, build-tested, and
+confirmed working -- see `docs/sequence-ip4-input-autoswap-planned.puml`
+(now marked superseded) for the original design.
 
-**Not yet build-tested as of this note being added** -- if the build
-fails on this specific include/hook, that's the first place to look,
-not the existing VLAN hooks (which were separately validated already).
+**It was reverted the following day** in favor of the orchestrator
+design (`docs/orchestrator-design.md`) -- the hook made RX a second
+writer of shared identity state alongside the TX path, which was
+judged structurally risky even after a real bug in it (mailbox/MAC-IP
+desync) was found and fixed. The orchestrator achieves the same
+practical result (reliable reception regardless of prior identity)
+by having a single component hold the correct identity for as long as
+a reply is expected, rather than reactively swapping on arrival.
+
+This section is left here as a historical record, matching this
+project's general practice of marking superseded designs rather than
+deleting them -- the `#define LWIP_HOOK_IP4_INPUT(...)` line is NOT
+part of the current patch (see the REVISION NOTE at the top of this
+file).
