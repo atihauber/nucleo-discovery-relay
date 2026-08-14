@@ -1,0 +1,70 @@
+@startuml "Discovery Relay - Lifesign Heartbeat Sequence (Planned)"
+title Discovery Relay — Lifesign Heartbeat Publish Cycle (PLANNED, NOT YET IMPLEMENTED)
+skinparam sequenceMessageAlign center
+skinparam defaultFontSize 14
+
+participant "MqttHeartbeatScheduler\n(job producer)" as sched
+participant "Orchestrator\n(sole identity writer)" as orch
+participant "Minimal MQTT publisher\n(hand-rolled, QoS 0)" as pub
+participant "MQTT broker\n(HA, VLAN 9)" as broker
+
+== Normal interval tick (e.g. every 30-60s) ==
+
+sched -> sched : interval elapsed
+sched -> orch : enqueue: JOB_HEARTBEAT\n(no hold requested)
+
+note over orch
+  Fire-and-forget shape, same as
+  JOB_KEEPALIVE -- unlike JOB_QUERY,
+  nothing waits on a reply, so no
+  self.hold is set. Next queued job
+  (a discovery query, ARP reannounce,
+  DHCP renewal) is free to run right
+  after this one completes.
+end note
+
+orch -> orch : dequeue JOB_HEARTBEAT
+orch -> orch : switch_identity(VLAN 9)\n(sole mutation point)
+orch -> pub : publish_heartbeat()
+
+== Success path ==
+
+pub -> broker : TCP connect()\n(short, explicit timeout)
+broker -> pub : connected
+pub -> broker : MQTT CONNECT\n(no auth / local broker,\nno Will registered)
+pub -> broker : MQTT PUBLISH (QoS 0)\ntopic: .../lifesign/state\npayload: "online"
+pub -> broker : close()
+pub -> orch : done (success)
+orch -> orch : advance to next\nqueued job
+
+== Broker unreachable / timeout path ==
+
+pub -> pub : connect() times out\n(bounded by explicit timeout,\nnot indefinite)
+pub -> orch : done (failure, logged)
+note right of orch
+  NOT treated like DHCP escalation --
+  a missed heartbeat is not existential
+  for relay function. No retry ladder,
+  no blocking new discovery jobs. Just
+  log and wait for the next scheduled
+  interval.
+end note
+orch -> orch : advance to next\nqueued job
+
+== Between cycles (no open connection) ==
+
+note over broker
+  No LWT: connection is closed cleanly
+  every cycle, so there's no live
+  session for a Will to fire on. HA-side
+  liveness instead relies on the MQTT
+  discovery config's expire_after --
+  if no "online" publish arrives within
+  N x heartbeat_interval, HA marks the
+  entity unavailable on its own.
+end note
+
+footer
+  Nucleo Discovery Relay | Lifesign Heartbeat Sequence (Planned) | Updated: 2026-08-14
+end footer
+@enduml

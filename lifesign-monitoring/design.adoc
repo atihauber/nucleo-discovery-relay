@@ -1,0 +1,273 @@
+= Lifesign Monitoring — Design
+:toc: left
+:sectnums:
+:source-highlighter: rouge
+:icons: font
+
+[NOTE]
+====
+*Status: NOT STARTED.* This document captures a design discussion, not
+implemented work. It exists so this can be picked up later without
+re-deriving the reasoning, the same way
+`docs/multi-netif-future-work.md` documents deferred work for the main
+relay. Nothing in `prototype-micropython/` currently references MQTT or
+any heartbeat mechanism.
+====
+
+== Goal
+
+Give Home Assistant visibility into whether this device's discovery
+relay is actually running, using HA's native MQTT integration
+(auto-discovered `connectivity` binary_sensor via MQTT discovery +
+`expire_after`).
+
+The precise thing to detect matters more than it first appears -- see
+<<why-not-icmp>>. The goal is not "is the board powered and networked,"
+it's "is `combined_relay.run()`'s Python loop still ticking."
+
+== Why not a simpler network-level check? [[why-not-icmp]]
+
+Home Assistant's built-in `ping:` binary_sensor platform could monitor
+this device with *zero* firmware changes -- just ping the Trusted-VLAN
+IP. This was seriously considered and rejected.
+
+`docs/orchestrator-design.md`'s "CRITICAL CORRECTION" section confirms,
+from reading the actual vendored `eth.c`, that `ETH_IRQHandler` calls
+`eth_process_frame()` **directly and synchronously inside the hardware
+interrupt** -- `netif->input()` -> `ethernet_input()` -> `ip4_input()`,
+all still inside the ISR:
+
+[source,c]
+----
+void ETH_IRQHandler(void) {
+    // ...
+    eth_process_frame(&eth_instance, len, buf);   // called DIRECTLY from the ISR
+    // ...
+}
+
+static void eth_process_frame(eth_t *self, size_t len, const uint8_t *buf) {
+    // ...
+    netif->input(p, netif) // -> ethernet_input() -> ip4_input() -> OUR HOOKS
+    // ...
+}
+----
+
+Because this board runs `NO_SYS=1` (no separate lwIP stack thread),
+ICMP echo replies get generated and sent from *inside that same
+interrupt handler*, entirely independent of whether the Python-level
+`combined_relay.run()` loop is alive, looping normally, or has crashed.
+
+**Consequence:** a ping-based check would report the device "online"
+even if the relay application itself had died -- a false negative on
+exactly the failure this monitoring exists to catch. This is not
+hypothetical: `run()`'s main loop wraps `select()` and per-packet
+`handle_incoming()` in `try`/`except`, but `keepalive.tick()`,
+`dhcp_scheduler.tick()`, and both `orch.tick()` calls are **not**
+wrapped. An uncaught exception there escapes `run()` entirely, and
+`boot.py` deliberately runs with no watchdog right now (see
+`PROJECT-SUSPENDED.md`). Today, that failure mode leaves the board
+sitting idle at a REPL prompt while still answering pings.
+
+[IMPORTANT]
+====
+Fixing that exception-handling gap (wrapping the tick calls, or
+re-arming the watchdog with real timing data -- both already listed as
+deferred work in `PROJECT-SUSPENDED.md`) is a **prerequisite**, not a
+parallel task. Without it, a crash stops the relay *and* stops the
+from-inside-the-loop heartbeat at the same moment -- which is the
+correct property -- but only once those uncaught paths are actually
+covered. Until then, an apparent "always publishing" heartbeat doesn't
+yet prove what it's meant to.
+====
+
+== Design decision: heartbeat as an Orchestrator job
+
+The single-netif / single-identity constraint documented in
+`docs/multi-netif-future-work.md` (three separate real recurrences of
+the same race) applies directly here: MQTT to HA only makes sense under
+the Trusted (VLAN 9) identity, and mutating identity outside the
+Orchestrator's single-writer discipline is exactly the class of bug
+this project has already hit and fixed multiple times.
+
+The heartbeat is therefore modeled as a job producer/consumer pair,
+matching the existing shape of `ArpKeepalive` and `DhcpRenewScheduler`
+in `combined_relay.py`:
+
+* `MqttHeartbeatScheduler` -- ticks on its own interval (e.g. 30-60s),
+  enqueues a `JOB_HEARTBEAT` job. Producer only, never touches identity
+  itself.
+* `Orchestrator._run_heartbeat_job()` -- dequeued and run like any other
+  job: `switch_identity(9)`, publish, done.
+
+**Fire-and-forget, not a held job.** Unlike `JOB_QUERY` (which sets
+`self.hold` and blocks the queue until a reply arrives or times out),
+a heartbeat publish has nothing to wait on -- it's the same shape as
+`JOB_KEEPALIVE`. No hold means no risk of a flaky broker blocking
+discovery relay the way a stuck query hold would.
+
+See `component-diagram.puml` for the full picture.
+
+== Transport design: minimal, not a full MQTT client
+
+A general-purpose client (e.g. `umqtt.simple`) is more machinery than
+this use case needs, and adds real risk given this board's constraints.
+The design deliberately trims to the minimum that still gets a native
+HA `connectivity` sensor with `expire_after`:
+
+[cols="1,2,2"]
+|===
+|Decision |What it removes |Why
+
+|Hand-rolled CONNECT + PUBLISH,
+not a vendored client library
+|Library dependency, general-purpose
+subscribe/session-management code
+this use case never exercises
+|~30-40 lines of wire format for this
+exact use case is smaller and more
+auditable than a general client, and
+avoids a compatibility unknown
+between micropython-lib versions and
+this board's patched firmware
+
+|QoS 0, no PUBACK wait
+|The blocking read-for-acknowledgment
+round trip
+|Only the initial `connect()` remains
+a blocking call; bounded by an
+explicit short `settimeout()` instead
+of an indefinite wait
+
+|No subscribe
+|Any reason to keep the socket open
+past the publish
+|This is a one-way liveness signal;
+nothing needs to be received back
+
+|No persistent session
+(connect -> publish -> close, every
+cycle)
+|Holding the Trusted identity
+indefinitely, which would starve
+Kids->Trusted query relay for as
+long as the connection stayed open
+|Directly the same class of conflict
+as the three prior single-identity
+recurrences in
+`multi-netif-future-work.md`
+
+|No LWT (Last Will and Testament)
+|Session state to register/track
+|A cleanly-closed, non-persistent
+connection never leaves a live
+session for a Will to fire on --
+liveness comes from `expire_after`
+instead (see below)
+|===
+
+**Bounded blocking risk.** The one remaining blocking call
+(`connect()`) is capped with an explicit short timeout, so a briefly
+unreachable broker causes a small, bounded relay stall (roughly the
+timeout value) rather than the indefinite hang a default-timeout
+blocking connect could cause -- the same class of problem the DHCP
+renewal light/verify split in `Orchestrator._run_dhcp_renew_job()`
+was built to avoid.
+
+**Failure policy: no escalation.** Unlike DHCP renewal (existential to
+that VLAN's function, hence the escalated retry ladder), a missed
+heartbeat is not existential to relay operation. On failure: log and
+drop, wait for the next scheduled interval. No retry tier, no refusing
+new discovery jobs. Treating a flaky broker as ordinary noise, not an
+emergency, keeps the monitoring feature from being able to degrade the
+device's actual job.
+
+See `sequence-heartbeat.puml` for both the success and
+broker-unreachable paths.
+
+== Home Assistant side
+
+* MQTT discovery config (retained, published once / on change) with
+  `device_class: connectivity`.
+* `expire_after` set to roughly N x the heartbeat interval -- this is
+  what actually declares the device "unavailable" between cycles, since
+  there's no LWT doing that job.
+* No credentials/auth complexity assumed beyond whatever the local
+  broker already requires -- this design does not introduce a new
+  secret separate from what the broker setup already needs.
+
+== Impact analysis
+
+* **Latency added to discovery relay:** bounded by one heartbeat job's
+  runtime per interval (a fast local publish, or the capped connect
+  timeout on failure) -- the same class of cost already accepted for
+  ARP keepalive and DHCP renewal jobs sharing the same queue.
+* **No change to the cross-VLAN allow-list surface.** MQTT traffic
+  never crosses VLANs -- it's VLAN-9-local traffic to a VLAN-9 broker,
+  outside the scope of `PROTOCOLS`/`QUERY_ROUTES`, which govern only
+  what's relayed *between* VLANs.
+* **New outbound capability on the Trusted VLAN.** This is a new thing
+  the device does on VLAN 9 that didn't exist before (an outbound
+  connection to the broker). Worth naming explicitly for symmetry with
+  this project's stated "allow-list, not general forwarding" security
+  philosophy (`docs/protocol-notes.md`), even though it doesn't cross
+  VLANs itself.
+* **No new persistent state.** Connect-publish-close every cycle means
+  there's no long-lived socket or session for the main loop to manage
+  or leak.
+
+== Rejected alternatives
+
+[cols="1,3"]
+|===
+|Option |Why rejected
+
+|ICMP/ARP-only liveness
+(HA `ping:` platform, zero firmware change)
+|Answered synchronously from the ETH interrupt handler, independent of
+whether the Python relay loop is alive -- proves the wrong thing (see
+<<why-not-icmp>>). Still worth running *alongside* the MQTT heartbeat
+as a separate, free signal ("board powered and networked" vs. "relay
+loop alive") -- not a replacement for it.
+
+|Raw UDP heartbeat to a custom listener
+|Cheapest possible transport (matches `announce()`'s cost), but HA has
+no native ingestion path for it -- would require building and
+maintaining a separate bridge/custom component on the HA side, which
+is more total moving parts than MQTT, not fewer.
+
+|Full MQTT client library (`umqtt.simple`), persistent connection
+|Persistent session holds the Trusted identity indefinitely, directly
+recreating the single-identity contention this project has already hit
+three times in a different guise (`multi-netif-future-work.md`).
+
+|Full MQTT client library, reconnect-per-cycle
+|Removes the persistent-identity problem, but keeps unnecessary
+protocol surface (subscribe support, ack-waiting) this use case never
+needs, and adds a library dependency for ~30 lines of hand-rollable
+wire format.
+|===
+
+== Open items / prerequisites
+
+* Fix (or explicitly accept and document) the uncaught-exception gap in
+  `run()`'s `tick()` calls -- see <<why-not-icmp>>. Without this, the
+  heartbeat's core claim ("this proves the loop is alive") is weaker
+  than intended.
+* Exact heartbeat interval not yet chosen -- should be short enough for
+  useful `expire_after` resolution, long enough to keep the periodic
+  identity-contention cost negligible. 30-60s was used as a working
+  assumption in the diagrams, not a decision.
+* Watchdog re-arming remains separately deferred per
+  `PROJECT-SUSPENDED.md`; this design does not change that decision
+  either way.
+* Broker address/credentials, discovery topic naming, and exact
+  `expire_after` multiplier are HA-side configuration choices, not yet
+  made.
+
+== Diagrams
+
+* `component-diagram.puml` -- where the heartbeat scheduler and minimal
+  MQTT publisher sit relative to the existing Orchestrator/RX/job
+  producers.
+* `sequence-heartbeat.puml` -- one publish cycle, both the success and
+  broker-unreachable paths, plus the between-cycles liveness note.

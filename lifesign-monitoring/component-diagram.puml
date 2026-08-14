@@ -1,0 +1,82 @@
+@startuml "Discovery Relay - Lifesign Heartbeat Architecture (Planned)"
+title Discovery Relay — Lifesign Heartbeat Architecture (PLANNED, NOT YET IMPLEMENTED)
+skinparam componentStyle rectangle
+skinparam packageStyle rectangle
+skinparam defaultFontSize 14
+
+package "RX (read-only)" as rx_layer #E6D9F2 {
+  [Protocol filter\n(PROTOCOLS table)] as rxfilter
+  [Expectation checker\n(read-only lookup)] as expcheck
+}
+
+package "Orchestrator" as orch_layer #D0F0E8 {
+  [Job queue consumer\n(sole identity writer)] as consumer
+  [Expectation table\n(sole owner)] as exptable
+}
+
+package "Job producers" as producers #FFE8CC {
+  [Discovery relay\n(query/reply)] as discovery
+  [ARP keepalive\n(job producer only)] as arpkeep
+  [DHCP renewal scheduler\n(T1 normal / T2 escalated)] as dhcprenew
+  [Lifesign heartbeat scheduler\n(job producer only)] as heartbeatsched #FFD9D9
+}
+
+package "Lifesign transport (planned, new)" as heartbeat_layer #FFD9D9 {
+  [Minimal MQTT publisher\n(hand-rolled, QoS 0,\nno subscribe, no session,\nno LWT)] as mqttpub
+}
+
+node "MQTT broker\n(Home Assistant, VLAN 9 / Trusted)" as broker #ECECEC
+
+rxfilter --> expcheck : matched packet
+expcheck --> consumer : "expectation found\n(read-only report)"
+
+discovery --> consumer : enqueue query job
+arpkeep --> consumer : enqueue reannounce job
+dhcprenew --> consumer : enqueue renewal job\n(normal or escalated)
+heartbeatsched --> consumer : enqueue heartbeat job\n(fire-and-forget, no hold)
+
+consumer --> exptable : setup / clear\n(ONLY writer)
+consumer --> consumer : owns netif identity\n(MAC + IP + VLAN tag)
+consumer --> mqttpub : run heartbeat job\n(under VLAN 9 identity)
+mqttpub --> broker : connect (bounded timeout)\n+ single QoS 0 PUBLISH\n+ close
+
+note bottom of consumer
+  Holds are never preemptable except
+  by the escalated DHCP-renewal case,
+  which refuses NEW discovery jobs
+  (does not interrupt an active hold).
+  Heartbeat jobs never hold either --
+  same fire-and-forget shape as ARP
+  keepalive, not the query/reply shape.
+end note
+
+note bottom of mqttpub
+  No persistent session: holding VLAN 9
+  identity indefinitely would starve
+  Kids->Trusted query relay for as long
+  as the connection stayed open (see
+  docs/multi-netif-future-work.md's three
+  prior recurrences of this exact class
+  of conflict). Connect, publish, close --
+  every cycle -- bounds the worst case
+  instead.
+end note
+
+note as rejectedNote
+  Rejected: ICMP/ARP-only liveness check.
+  eth_process_frame() runs synchronously
+  inside ETH_IRQHandler (confirmed against
+  vendored eth.c, see orchestrator-design.md's
+  CRITICAL CORRECTION) -- lwIP answers ICMP
+  from the interrupt handler independent of
+  whether combined_relay.run()'s Python loop
+  is alive. A ping check would report "online"
+  even if the relay application itself had
+  crashed, which is the exact failure this
+  heartbeat exists to catch.
+end note
+
+footer
+  Nucleo Discovery Relay | Lifesign Heartbeat Architecture (Planned) | Updated: 2026-08-14
+end footer
+@enduml
