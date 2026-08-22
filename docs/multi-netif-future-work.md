@@ -7,6 +7,32 @@ WHAT it actually involves, and a realistic effort estimate, based on
 what was learned building the (working, deployed) single-netif
 orchestrator design in `orchestrator-design.md`.
 
+## Framing: this is speculative future-proofing, not a fix for an observed problem
+
+The relay's actual usage is client->server and one-directional:
+discovery queries originate on the Kids_Media VLAN and are routed to
+the Trusted VLAN, where the services (Jellyfin, etc.) live (see
+`protocol-notes.md`). There is no current pattern of the relay needing
+to serve multiple VLANs *simultaneously* -- one query, one reply, one
+boundary crossing at a time, which is exactly what the deployed
+single-identity orchestrator already handles correctly and
+race-free.
+
+**No instance of this has ever been observed as a real problem in
+practice.** There is also no logging/telemetry in the relay that would
+have caught request contention even if it had occurred, so this is
+genuinely unconfirmed demand, not a confirmed non-issue -- but as of
+writing, nothing in the deployment history (see `PROJECT-SUSPENDED.md`)
+records the single-request serialization actually delaying a client.
+
+Multi-netif support would only become relevant if the topology grows
+to need genuinely simultaneous multi-VLAN service (e.g. a second
+client VLAN also querying Trusted at the same time, or services living
+on more than one VLAN). Until then, this is poorly-motivated
+future-proofing rather than a response to a real limitation -- a fine
+thing to keep scoped and ready, just worth being honest that the
+motivation is speculative, not evidenced.
+
 ## Why this exists: three recurrences of the same race
 
 Over the course of implementing the discovery relay, three separate

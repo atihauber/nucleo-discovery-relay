@@ -38,21 +38,38 @@ whether that's tomorrow or months from now.
 ## What's deliberately deferred, not forgotten
 
 - **Multi-netif architecture** -- see `multi-netif-future-work.md` for
-  the full effort estimate (~2-3 weeks) and staged plan. Needed only
-  for genuine concurrent multi-request handling, which this project's
-  actual usage pattern is not expected to require in practice.
-- **Watchdog timeout tuning for the `heavy` DHCP path** -- deliberately
-  NOT tuned yet; a watchdog that silently resets during active
-  development hides the evidence needed to debug real issues. Revisit
-  this specifically once actually walking away from active
-  development, with real-world DHCP renewal timing data from the
-  deployment period informing the choice, rather than the worst-case
-  theoretical numbers available during initial design.
-- **`lwipopts.h`'s patch is still only tracked as manual instructions**
-  (`firmware-patch/lwipopts-patch.md`), not an enforceable diff file or
-  vendored snapshot. A real, if lower-urgency, version-control gap --
-  see the "monorepo"/vendoring conversation from earlier in this
-  project's history if picking this up.
+  the full effort estimate (~2-3 weeks) and staged plan. As of the
+  2026-08-22 freeze, this is explicitly framed as speculative
+  future-proofing, not a response to an observed problem: the relay's
+  actual usage is one-directional client-server (Kids_Media ->
+  Trusted), and the single-request limitation has never been observed
+  causing a real issue in production.
+
+## Closed out at freeze time (2026-08-22)
+
+- **Watchdog re-armed in the repo** (`boot.py`, `machine.WDT(timeout=15000)`)
+  -- **not yet live on the physical board.** This is a source change
+  only; the running device still has the old no-watchdog `boot.py`
+  until it's actually reflashed, which isn't planned unless/until the
+  board has issues. When that reflash happens (for this reason or any
+  other), it'll pick up the watchdog for free -- no separate action
+  needed then. The "wait for real deployment timing data" plan below
+  turned out to be unnecessary to resolve the code side of this:
+  `lan.ifconfig("dhcp")`'s blocking duration is hard-bounded at
+  10000ms by MicroPython's own C glue
+  (`extmod/network_lwip.c`'s `mod_network_nic_ifconfig()`), confirmed
+  by reading the source, not lease-dependent. The prior 8000ms guess
+  was actually unsafe (shorter than that hard ceiling). 15000ms gives
+  headroom above the confirmed bound.
+- **`lwipopts.h` vendoring gap closed, lightweight.** The actual patch
+  is now tracked directly in this repo as
+  `prototype-micropython/firmware-patch/lwipopts.patch` (a real diff
+  against MicroPython `v1.28.0`) plus `lwipopts.h.patched` (full
+  resulting file), so it no longer depends solely on the separate local
+  clone at `~/Git-projects/micropython` surviving. The full-tree
+  vendoring plan in `docs/vendoring.md` was deliberately NOT run --
+  disproportionate (50-200MB, ongoing re-vendor maintenance) for a
+  project being frozen, when the diff alone resolves the actual risk.
 - **ACL rules for actual media streaming** (TCP 8096, 50001/50002) and
   **moving the TVs into Kids VLAN** -- the planned rollout (relay ->
   ACLs -> move devices) never advanced past step one. The relay itself

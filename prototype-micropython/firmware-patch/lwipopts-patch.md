@@ -1,5 +1,20 @@
 # lwipopts.h patch
 
+**Vendored (2026-08-22):** this patch is confirmed against MicroPython
+tag `v1.28.0` (commit `e0e9fbb17ed6fd06bb76e266ae554784c9c80804`) and is
+now tracked directly in this repo, not solely in the separate local
+clone at `~/Git-projects/micropython`:
+
+- `lwipopts.patch` -- the actual diff, apply with `git apply` or `patch
+  -p1` from the MicroPython source root.
+- `lwipopts.h.patched` -- the full resulting file, for cases where
+  applying against a different base version fails and a manual diff is
+  easier than debugging a patch conflict.
+
+The full MicroPython source tree itself is still NOT vendored into
+this repo (see `docs/vendoring.md` for that larger, deliberately
+deferred option) -- only this small, actually-load-bearing patch is.
+
 **REVISION NOTE (2026-07-18):** the `LWIP_HOOK_IP4_INPUT` line
 previously in this patch has been REMOVED, not just had its C function
 emptied out -- see `docs/orchestrator-design.md`. If you applied an

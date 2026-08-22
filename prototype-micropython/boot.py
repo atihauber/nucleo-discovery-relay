@@ -1,32 +1,40 @@
 """
 Auto-start the combined discovery relay on every boot/reset.
-NO WATCHDOG -- deliberately deferred, see PROJECT-SUSPENDED.md.
 
 MicroPython runs boot.py automatically before dropping to the REPL.
 This brings the interface up and starts the relay loop unattended, so
 it self-recovers from a power cycle or physical reset without a human
 needing to reconnect a REPL session and type commands manually.
 
-WHY NO WATCHDOG (see PROJECT-SUSPENDED.md for the full reasoning): a
-watchdog that silently resets the board hides the evidence needed to
-debug real issues -- exactly the problem that made the original
-bootstrap-starves-the-watchdog crash-loop bug so confusing to diagnose
-earlier in this project. The `heavy` DHCP renewal path
-(combined_relay.py's Orchestrator._run_dhcp_renew_job) can legitimately
-block for longer than was safe to guess a watchdog timeout for without
-real deployment data. Re-add the watchdog deliberately, with a timeout
-chosen from ACTUAL observed DHCP renewal timing during this deployment
-period, not from worst-case theoretical numbers -- see
-docs/orchestrator-design.md's DHCP timing discussion for context.
+WATCHDOG TIMEOUT (15000ms), re-armed 2026-08-22: previously deferred
+(see PROJECT-SUSPENDED.md) pending real timing data for the `heavy`
+DHCP renewal path (combined_relay.py's
+Orchestrator._run_dhcp_renew_job), rather than reusing the prior,
+unvalidated `machine.WDT(timeout=8000)` guess from git history.
 
-For a watchdog-enabled version, see the project's git history (the
-prior `boot.py` that armed `machine.WDT(timeout=8000)`) -- do not just
-restore it as-is without first working out the `heavy`-path timing
-question properly.
+That data turned out to be unnecessary: `lan.ifconfig("dhcp")` (the
+call the `heavy` path uses) is hard-bounded by MicroPython's own C glue
+at exactly 10000ms, confirmed by reading
+extmod/network_lwip.c's `mod_network_nic_ifconfig()` -- it polls
+`dhcp_supplied_address()` every 100ms and unconditionally raises
+OSError past 10000ms, regardless of DHCP lease duration. The OLD 8000ms
+guess was actually UNSAFE: it was shorter than this hard 10s ceiling,
+so it could have reset the board mid-renewal before the DHCP call ever
+got the chance to time out into the `except OSError` fallback that
+combined_relay.py already handles.
+
+15000ms gives headroom above that confirmed 10s ceiling for the
+surrounding interface bounce (`lan.active(False)`/`lan.active(True)`)
+in the heavy path, without needing to trust an unvalidated guess. The
+main loop feeds the watchdog once per `select()` iteration
+(combined_relay.py, right after select() returns) -- the heavy job's
+whole blocking call must fit inside that single feed-to-feed window,
+which this timeout is sized for.
 """
 
 import network
 import time
+import machine
 
 lan = network.LAN()
 lan.active(True)
@@ -36,10 +44,12 @@ lan.active(True)
 # would just queue/retry), but avoids noisy early failures in the log.
 time.sleep(2)
 
-print("boot.py: interface active (no watchdog), starting combined_relay")
+wdt = machine.WDT(timeout=15000)
+
+print("boot.py: interface active, watchdog armed (15000ms), starting combined_relay")
 
 import combined_relay
-combined_relay.run(lan=lan, wdt=None)
+combined_relay.run(lan=lan, wdt=wdt)
 
 # combined_relay.run() is an infinite loop and should never return
 # under normal operation. If it ever does, print clearly rather than
