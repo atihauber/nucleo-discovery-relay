@@ -1,0 +1,4 @@
+[submodule "firmware/micropython"]
+	path = firmware/micropython
+	url = https://github.com/atihauber/micropython.git
+	branch = relay/v1.28.0
