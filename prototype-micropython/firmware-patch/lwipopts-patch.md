@@ -1,78 +1,22 @@
-# lwipopts.h patch
+# lwipopts.h change (lives in the MicroPython fork)
 
-**Vendored (2026-08-22):** this patch is confirmed against MicroPython
-tag `v1.28.0` (commit `e0e9fbb17ed6fd06bb76e266ae554784c9c80804`) and is
-now tracked directly in this repo, not solely in the separate local
-clone at `~/Git-projects/micropython`:
+This change is no longer a patch applied by hand. It is a commit on the
+`relay/v1.28.0` branch of the MicroPython fork
+(`https://github.com/atihauber/micropython`), which this repo pins as
+the git submodule `firmware/micropython` -- see `build-instructions.md`.
+`git -C firmware/micropython diff v1.28.0 HEAD` shows it. This file keeps
+the rationale and history; the code itself is in the fork.
 
-- `lwipopts.patch` -- the actual diff, apply with `git apply` or `patch
-  -p1` from the MicroPython source root.
-- `lwipopts.h.patched` -- the full resulting file, for cases where
-  applying against a different base version fails and a manual diff is
-  easier than debugging a patch conflict.
-
-The full MicroPython source tree itself is still NOT vendored into
-this repo (see `docs/vendoring.md` for that larger, deliberately
-deferred option) -- only this small, actually-load-bearing patch is.
+What it does, in `ports/stm32/lwip_inc/lwipopts.h` before the
+`lwipopts_common.h` include: define `ETHARP_SUPPORT_VLAN 1`, include
+`vlan_relay.h`, and register `LWIP_HOOK_VLAN_CHECK` /
+`LWIP_HOOK_VLAN_SET` to `vlan_relay_check` / `vlan_relay_set`. It
+touches the STM32 port's opts file only, not the shared
+`extmod/lwip-include/lwipopts_common.h`.
 
 **REVISION NOTE (2026-07-18):** the `LWIP_HOOK_IP4_INPUT` line
-previously in this patch has been REMOVED, not just had its C function
-emptied out -- see `docs/orchestrator-design.md`. If you applied an
-earlier version of this patch with that line present, remove it from
-your `lwipopts.h` too; leaving a stale `#define` pointing at a
-function that no longer exists will fail to compile.
-
-Apply this to `ports/stm32/lwip_inc/lwipopts.h` in the MicroPython
-source tree (NOT the shared `extmod/lwip-include/lwipopts_common.h` --
-that file is shared across all ports and should stay untouched).
-
-Insert before the line `#include "extmod/lwip-include/lwipopts_common.h"`:
-
-```c
-// --- VLAN relay project: enable 802.1Q tagged frame support ---
-#define ETHARP_SUPPORT_VLAN              1
-#include "vlan_relay.h"
-#define LWIP_HOOK_VLAN_CHECK(netif, ethhdr, vlan) \
-    vlan_relay_check(netif, ethhdr, vlan)
-#define LWIP_HOOK_VLAN_SET(netif, p, src, dst, eth_type) \
-    vlan_relay_set(netif, p, src, dst, eth_type)
-// --- end VLAN relay project ---
-```
-
-Resulting file should look like:
-
-```c
-#ifndef MICROPY_INCLUDED_STM32_LWIP_LWIPOPTS_H
-#define MICROPY_INCLUDED_STM32_LWIP_LWIPOPTS_H
-#include STM32_HAL_H
-#define LWIP_NETIF_EXT_STATUS_CALLBACK  1
-#define LWIP_LOOPIF_MULTICAST           1
-#define LWIP_LOOPBACK_MAX_PBUFS         8
-#define LWIP_IPV6                       0
-#define LWIP_RAND() rng_get()
-
-// --- VLAN relay project: enable 802.1Q tagged frame support ---
-#define ETHARP_SUPPORT_VLAN              1
-#include "vlan_relay.h"
-#define LWIP_HOOK_VLAN_CHECK(netif, ethhdr, vlan) \
-    vlan_relay_check(netif, ethhdr, vlan)
-#define LWIP_HOOK_VLAN_SET(netif, p, src, dst, eth_type) \
-    vlan_relay_set(netif, p, src, dst, eth_type)
-// --- end VLAN relay project ---
-
-#if defined(STM32N6)
-#define MEM_SIZE                        (64 * 1024)
-#define PBUF_POOL_SIZE                  (32)
-#define TCP_MSS                         (1460)
-#define TCP_WND                         (16 * TCP_MSS)
-#define TCP_SND_BUF                     (16 * TCP_MSS)
-#define MEMP_NUM_TCP_SEG                (64)
-#endif
-// Include common lwIP configuration.
-#include "extmod/lwip-include/lwipopts_common.h"
-extern uint32_t rng_get(void);
-#endif // MICROPY_INCLUDED_STM32_LWIP_LWIPOPTS_H
-```
+previously in this change was REMOVED, not just had its C function
+emptied out -- see `docs/orchestrator-design.md`.
 
 ## Why here, not the common file
 

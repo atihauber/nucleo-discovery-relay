@@ -61,15 +61,12 @@ whether that's tomorrow or months from now.
   by reading the source, not lease-dependent. The prior 8000ms guess
   was actually unsafe (shorter than that hard ceiling). 15000ms gives
   headroom above the confirmed bound.
-- **`lwipopts.h` vendoring gap closed, lightweight.** The actual patch
-  is now tracked directly in this repo as
-  `prototype-micropython/firmware-patch/lwipopts.patch` (a real diff
-  against MicroPython `v1.28.0`) plus `lwipopts.h.patched` (full
-  resulting file), so it no longer depends solely on the separate local
-  clone at `~/Git-projects/micropython` surviving. The full-tree
-  vendoring plan in `docs/vendoring.md` was deliberately NOT run --
-  disproportionate (50-200MB, ongoing re-vendor maintenance) for a
-  project being frozen, when the diff alone resolves the actual risk.
+- **`lwipopts.h` change no longer at risk of loss.** Superseded
+  2026-10-14: the change is a commit on the `relay/v1.28.0` branch of
+  a MicroPython fork on GitHub, pinned as the submodule
+  `firmware/micropython` (see `prototype-micropython/build-instructions.md`).
+  The interim patch files and the unused full-tree vendoring plan
+  (`vendor_micropython.sh`, `docs/vendoring.md`) were removed.
 - **ACL rules for actual media streaming** (TCP 8096, 50001/50002) and
   **moving the TVs into Kids VLAN** -- the planned rollout (relay ->
   ACLs -> move devices) never advanced past step one. The relay itself

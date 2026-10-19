@@ -1,49 +1,47 @@
 # Building the VLAN-patched firmware
 
-**Version control note:** as of 2026-07-17, this project vendors a
-patched copy of the MicroPython source tree directly into this repo
-(`firmware/vendor/micropython/`), so a fresh clone of this repo alone
-is sufficient to build -- see `docs/vendoring.md` for why and how.
-Everything below still applies for the INITIAL clone-and-patch step
-(needed once, to produce the source that then gets vendored) --
-it's just no longer something you need to keep around separately
-afterward.
+**Version control note:** as of 2026-10-14 the patched MicroPython lives
+in a fork on GitHub (`https://github.com/atihauber/micropython`,
+branch `relay/v1.28.0`, branched off the upstream tag `v1.28.0`),
+pinned by this repo as the git submodule `firmware/micropython`. A
+recursive clone of this repo is sufficient to build; there is no
+separate clone and no patch step. The earlier approaches (a hand-applied
+patch, and the never-run full-tree vendoring) are retired -- the change
+itself is described in `firmware-patch/lwipopts-patch.md`.
 
 ## Prerequisites
 
-Already confirmed working in Phase 1 baseline:
 - `arm-none-eabi-gcc` toolchain (`gcc-arm-none-eabi` apt package)
 - `stlink-tools` (for flashing)
-- MicroPython source cloned separately, sibling to this repo:
+- The submodule checked out:
   ```bash
-  cd ~/Git-projects
-  git clone https://github.com/micropython/micropython.git
-  cd micropython
-  git checkout v1.28.0
-  git submodule update --init lib/lwip lib/stm32lib
-  cd mpy-cross && make && cd ..
+  git clone --recurse-submodules https://github.com/atihauber/nucleo-discovery-relay.git
+  # or, in an existing clone:
+  git submodule update --init firmware/micropython
   ```
+  Do not add `--recursive` to the submodule update: that would fetch all
+  of MicroPython's nested submodules. The build step below fetches only
+  the ones the STM32 port needs.
 
-## Applying this patch
+## The user C module
 
-1. **lwipopts.h** -- apply the changes in `lwipopts-patch.md` to
-   `micropython/ports/stm32/lwip_inc/lwipopts.h`.
-
-2. **vlan_relay.c / vlan_relay.h / micropython.mk** -- these three files
-   in this directory (`firmware-patch/`) together form a MicroPython
-   "user C module". Copy this whole `firmware-patch/` directory
-   somewhere the build can reference via `USER_C_MODULES`, e.g.:
-   ```bash
-   mkdir -p ~/Git-projects/mp-user-modules/vlan_relay
-   cp firmware-patch/vlan_relay.c firmware-patch/vlan_relay.h firmware-patch/micropython.mk \
-     ~/Git-projects/mp-user-modules/vlan_relay/
-   ```
+`vlan_relay.c` / `vlan_relay.h` / `micropython.mk` in `firmware-patch/`
+form a MicroPython "user C module". `USER_C_MODULES` must name a
+directory that contains the module as a subdirectory, so a one-time
+symlink provides that (the zbook needs it too):
+```bash
+mkdir -p ~/Git-projects/mp-user-modules
+ln -s ~/Git-projects/nucleo-discovery-relay/prototype-micropython/firmware-patch \
+  ~/Git-projects/mp-user-modules/vlan_relay
+```
 
 ## Building
 
 ```bash
-cd ~/Git-projects/micropython/ports/stm32
-make BOARD=NUCLEO_F429ZI USER_C_MODULES=~/Git-projects/mp-user-modules
+cd ~/Git-projects/nucleo-discovery-relay/firmware/micropython
+make -C mpy-cross
+make -C ports/stm32 BOARD=NUCLEO_F429ZI submodules
+make -C ports/stm32 BOARD=NUCLEO_F429ZI USER_C_MODULES=$HOME/Git-projects/mp-user-modules
 ```
 
 Note: unlike some third-party STM32 MicroPython porting guides found
