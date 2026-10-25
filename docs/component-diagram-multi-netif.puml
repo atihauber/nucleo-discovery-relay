@@ -1,0 +1,29 @@
+@startuml component-diagram-multi-netif
+title Multi-netif relay: one lwIP netif per VLAN identity
+
+skinparam componentStyle rectangle
+
+node "NUCLEO-F429ZI" {
+  component "ETH MAC + DMA\n(promiscuous)" as eth
+  component "eth_process_frame()\n(ISR)" as isr
+  component "VID -> netif table\n(read-only after setup)" as table
+  component "netif VLAN 237\nown MAC, own DHCP" as n1
+  component "netif VLAN 9\nown MAC, own DHCP" as n2
+  component "lwIP\nIP4_ROUTE_SRC hook\nVLAN_CHECK / VLAN_SET" as lwip
+  component "relay (Python)\nsocket pair per route" as relay
+}
+
+cloud "Trunk port\n(802.1Q)" as trunk
+
+trunk --> eth : tagged frames
+eth --> isr
+isr --> table : peek VID
+table --> n1 : VID 237
+table --> n2 : VID 9
+table --> isr : miss = drop
+n1 --> lwip
+n2 --> lwip
+lwip --> relay : UDP 7359 / 1900
+relay --> lwip : send from identity IP
+lwip --> eth : shared linkoutput,\nVID from sending netif
+@enduml
