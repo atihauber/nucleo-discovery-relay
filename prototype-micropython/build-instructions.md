@@ -88,6 +88,35 @@ the resulting frame is tagged VLAN 9, not 237 -- this is the real
 end-to-end proof that Python now controls per-packet VLAN tagging,
 not just a hardcoded default.
 
+## Deploying the Python files (read this before flashing)
+
+Flashing firmware with `st-flash` **erases the board's Python filesystem**
+(the erase covers the whole address range of the hex file, which includes
+the filesystem sectors). After every flash the board boots to a bare REPL
+with default `boot.py`/`main.py`, so redeploy everything:
+
+```bash
+cd prototype-micropython
+~/.venvs/nucleo/bin/python board_deploy.py --reset boot.py combined_relay.py arp_keepalive.py
+```
+
+`board_deploy.py` exists because `mpremote cp` does not work on this board:
+writing the internal flash filesystem is slow (about 37 s for the 29 KB
+`combined_relay.py`), mpremote gives up after 10 s, and the aborted writes
+leave orphaned FAT clusters that fill the 95 KiB filesystem. The tool stages
+the file in RAM, writes it in one call with a long timeout and verifies the
+SHA-256. For the same reason `sync_large_file.sh` is obsolete.
+
+To get a prompt while the relay is running, `boot.py` re-runs on every normal
+`mpremote` connection (soft reset), so attach with `mpremote connect
+/dev/ttyACM0 resume ...` (no soft reset) or use `board_deploy.py`, which does
+the same. A stock `st-flash reset` can fail with "Failed to enter SWD mode"
+once the firmware is running; use `st-flash --connect-under-reset reset`.
+
+DHCP now includes address conflict detection (see `lwipopts.h` in the fork),
+so each bind takes about 10 s; `combined_relay.py` waits for it with
+`_dhcp_bind()` (30 s deadline) instead of `lan.ifconfig("dhcp")` (hard 10 s).
+
 ## Flashing the custom build
 
 Same as the baseline (see PHASE1-BASELINE.md), but from the build

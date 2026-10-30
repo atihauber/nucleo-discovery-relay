@@ -56,6 +56,16 @@ PLACEHOLDER_IP = b"\x00\x00\x00\x00"
 
 PENDING_TIMEOUT_MS = 5000
 
+# A DHCP bind now includes RFC 5227 address-conflict detection (ACD,
+# enabled in the firmware's lwipopts.h): 6-9 s of ARP probes and
+# announcements before lwIP accepts the offered address, on top of the
+# DHCP exchange itself, and a declined (conflicting) offer adds a 10 s
+# back-off before the next one. lan.ifconfig("dhcp") gives up after a
+# hard 10 s (extmod/network_lwip.c), which is too tight for that, so
+# binds wait with this longer deadline via _dhcp_bind() instead.
+DHCP_BIND_TIMEOUT_MS = 30 * 1000
+DHCP_POLL_MS = 100
+
 # --- Query routing allow-list ------------------------------------------------
 #
 # Explicit control over WHICH DIRECTION a query is allowed to be
@@ -157,6 +167,28 @@ _PREFIX_TO_VLAN = {}
 _ALL_VLAN_IDS = [ident["vlan_id"] for ident in IDENTITIES]
 
 
+def _dhcp_bind(lan, wdt=None, timeout_ms=DHCP_BIND_TIMEOUT_MS):
+    """
+    Starts DHCP on the current identity and blocks until lwIP reports
+    a bound address (which, with ACD enabled, only happens after the
+    offered address has been probed and found free). Raises OSError on
+    timeout, like lan.ifconfig("dhcp") did, but with a deadline that
+    fits ACD. Feeds the watchdog while waiting, so a long bind cannot
+    starve it.
+
+    Same start logic as ifconfig("dhcp"): an existing lease is renewed,
+    otherwise DHCP is restarted from scratch.
+    """
+    lan.ipconfig(dhcp4=True)
+    start = time.ticks_ms()
+    while not lan.ipconfig("has_dhcp4"):
+        if time.ticks_diff(time.ticks_ms(), start) > timeout_ms:
+            raise OSError("timeout waiting for DHCP to get IP address")
+        if wdt is not None:
+            wdt.feed()
+        time.sleep_ms(DHCP_POLL_MS)
+
+
 def _resolve_identity_dhcp(ident, lan, wdt=None):
     """
     Bootstrap sequence for a DHCP-sourced identity:
@@ -207,7 +239,7 @@ def _resolve_identity_dhcp(ident, lan, wdt=None):
         # gives it a fresh full budget rather than whatever's left
         # over from earlier bootstrap steps.
         wdt.feed()
-    lan.ifconfig("dhcp")
+    _dhcp_bind(lan, wdt)
     real_ip, real_mask, real_gw, _dns = lan.ifconfig()
     print("dhcp: VLAN", ident["vlan_id"], "got", real_ip)
 
@@ -308,8 +340,9 @@ DHCP_RENEW_RETRY_MS = 60 * 1000  # 1 minute
 
 
 class Orchestrator:
-    def __init__(self, lan):
+    def __init__(self, lan, wdt=None):
         self.lan = lan
+        self.wdt = wdt  # fed while a (long) heavy DHCP bind blocks
         self.queue = []
         self.hold = None  # dict describing the active hold, or None
         self.dhcp_escalated = set()  # vlan_ids currently retrying urgently
@@ -465,7 +498,7 @@ class Orchestrator:
                 self.lan.active(False)
                 self.lan.active(True)
                 vlanrelay.set_next_vlan(vlan_id)
-                self.lan.ifconfig("dhcp")
+                _dhcp_bind(self.lan, self.wdt)
                 real_ip = self.lan.ifconfig()[0]
                 print("dhcp: VLAN", vlan_id, "renewed (heavy):", real_ip)
                 self.dhcp_escalated.discard(vlan_id)
@@ -592,7 +625,7 @@ def run(lan=None, wdt=None):
     """
     register_all_identities(lan, wdt)
 
-    orch = Orchestrator(lan)
+    orch = Orchestrator(lan, wdt)
 
     sock_by_proto = {}
 

@@ -30,6 +30,14 @@ main loop feeds the watchdog once per `select()` iteration
 (combined_relay.py, right after select() returns) -- the heavy job's
 whole blocking call must fit inside that single feed-to-feed window,
 which this timeout is sized for.
+
+UPDATE (DHCP address-conflict detection): with ACD enabled in the
+firmware, a DHCP bind takes 6-9 s of probing on top of the exchange,
+and a conflicting offer adds a 10 s back-off, so the 10 s ceiling above
+no longer fits. combined_relay.py now binds via _dhcp_bind(), which
+waits up to 30 s with its own deadline AND feeds the watchdog while it
+waits -- the 15000ms timeout therefore only has to cover the gap
+between feeds (100 ms polls), not the whole bind.
 """
 
 import network
