@@ -1,5 +1,7 @@
 # PROJECT SUSPENDED — 2026-07-19
 
+> **RESUMED 2026-10-15.** The multi-netif rewrite was built and validated on the board the same night; see `docs/multi-netif-architecture.md` ("As built") and `prototype-micropython/build-instructions.md`. The status below describes the single-netif relay at the freeze; its code is now in `prototype-micropython/legacy-single-netif/`.
+
 This project is paused here, deliberately, in a known-good,
 working state. This document is the entry point for resuming it,
 whether that's tomorrow or months from now.

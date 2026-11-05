@@ -1,5 +1,7 @@
 # Phase 1 — VLAN Hook Validation (MAJOR MILESTONE)
 
+> **Historical (paths moved 2026-10-15).** The user C module is now `firmware/user-modules/vlan_relay/` (in this repo, no `mp-user-modules` copy or symlink), and the single-netif relay Python (`combined_relay.py`, `arp_keepalive.py`, `sync_large_file.sh`, ...) is in `prototype-micropython/legacy-single-netif/`. See `prototype-micropython/build-instructions.md` for the current build and deploy steps.
+
 **Date:** 2026-07-15
 **Firmware:** custom build, MicroPython v1.28.0-dirty, patched per
 `firmware-patch/` (lwipopts.h + vlan_relay.c/h via USER_C_MODULES)

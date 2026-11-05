@@ -1,5 +1,7 @@
 # Dual-MAC Redesign
 
+> **Note (2026-10-15):** the one-MAC-per-VLAN rule still holds and is now implemented as one netif per VLAN, each with its own MAC (`multi-netif-architecture.md`). The mailbox and `hwaddr` swapping described here are gone, and the `ethernet_input()` patch proposed below was never needed.
+
 ## Why
 
 Extensive session-long investigation (see `known-issue-cross-vlan-transmit.md`)

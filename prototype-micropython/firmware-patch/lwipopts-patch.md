@@ -57,3 +57,22 @@ project's general practice of marking superseded designs rather than
 deleting them -- the `#define LWIP_HOOK_IP4_INPUT(...)` line is NOT
 part of the current patch (see the REVISION NOTE at the top of this
 file).
+
+## Current state of the fork's changes (2026-10-15)
+
+The fork (`relay/v1.28.0`) now carries more than the VLAN hooks described
+above; all of it is in `ports/stm32/lwip_inc/lwipopts.h` unless noted. The
+reasons are in `docs/multi-netif-architecture.md` ("As built").
+
+- The VLAN hooks (`LWIP_HOOK_VLAN_CHECK`, `LWIP_HOOK_VLAN_SET`) now delegate to
+  the per-netif module; no `LWIP_HOOK_IP4_INPUT` auto-swap any more. A new,
+  read-only `LWIP_HOOK_IP4_INPUT` only drops unicast addressed to another
+  netif's IP, and `LWIP_HOOK_IP4_ROUTE_SRC` routes by source address.
+- DHCP address conflict detection on (`LWIP_DHCP_DOES_ACD_CHECK`), set after the
+  common header, which turns it off unconditionally.
+- `MEMP_NUM_UDP_PCB` 21 (stock: 4 + 1) and `LWIP_INCOMING_PACKET_QUEUE_LEN` 16
+  (stock: 4, hard-coded in `extmod/modlwip.c`, made overridable there).
+- `ports/stm32/eth.c`, `eth.h`: a weak `eth_rx_netif_select()` hook in the
+  receive interrupt, and `eth_netif_output` made non-static.
+
+`git -C firmware/micropython diff v1.28.0` shows all of it.

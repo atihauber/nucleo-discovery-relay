@@ -22,8 +22,8 @@ bridge or router.
 
 ## Scope
 
-- **Jellyfin discovery** (UDP broadcast, port 7359) — implemented first
-- **SSDP** (multicast 239.255.255.250:1900) — planned, second pass
+- **Jellyfin discovery** (UDP broadcast, port 7359) — implemented
+- **SSDP** (multicast 239.255.255.250:1900) — implemented
 
 ## Structure
 
@@ -45,10 +45,17 @@ setup steps and gotchas encountered getting this running.
 
 ## Status
 
-Phase 1 (MicroPython prototype) — baseline validated (stock firmware,
-Ethernet, DHCP, UDP send all confirmed working). Next: test how a stock
-build behaves on an 802.1Q trunk port, before writing any VLAN hook
-patch.
+Multi-netif firmware built and validated on hardware (2026-10-15): one lwIP
+netif per VLAN, each with its own MAC and DHCP client (with address conflict
+detection), receive dispatch by VLAN ID in the Ethernet interrupt, and a
+Python relay (`prototype-micropython/relay.py`) that forwards every reply to
+Jellyfin and SSDP searches. Confirmed with the real TV on Kids_Media. Open:
+the address-conflict test and arming the watchdog for unattended running. Details
+and results: `docs/multi-netif-architecture.md`. How to build, flash and
+deploy: `prototype-micropython/build-instructions.md`.
+
+Earlier: Phase 1 (MicroPython prototype) baseline, VLAN hooks and the
+single-netif relay, kept in `prototype-micropython/legacy-single-netif/`.
 
 ## Related
 

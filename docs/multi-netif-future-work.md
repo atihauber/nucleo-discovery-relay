@@ -1,5 +1,7 @@
 # Multi-Netif Architecture (Future Work -- Not Started)
 
+> **DONE (2026-10-15).** This was the plan; the work is described in `multi-netif-architecture.md` ("As built") and tracked in the private tracker's issue #2. Stage 1 to 3 went much faster than estimated here, mostly because the interrupt dispatch only needed one small hook in the stock driver. The routing question in Stage 3 turned out to need an explicit `LWIP_HOOK_IP4_ROUTE_SRC`, as suspected. The "speculative" framing below is out of date: the single-netif design caused an observed DHCP address collision and the dropped SSDP replies.
+
 **Status: NOT STARTED.** This document exists so this work can be
 picked up later -- tomorrow, or months from now -- without needing to
 re-derive the reasoning that led here. It captures WHY this is needed,

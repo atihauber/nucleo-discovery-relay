@@ -44,12 +44,20 @@ WRITE_TIMEOUT = 300   # seconds allowed for the single flash write
 def connect():
     last = None
     for _ in range(6):
+        t = None
         try:
             t = SerialTransport(PORT, baudrate=115200)
             t.enter_raw_repl(soft_reset=False)
             return t
         except Exception as e:
             last = e
+            if t is not None:
+                # Without this the port stays locked and every retry fails
+                # with "failed to access", hiding the real error.
+                try:
+                    t.close()
+                except Exception:
+                    pass
             time.sleep(3)
     raise SystemExit("cannot reach the board on %s: %s" % (PORT, last))
 

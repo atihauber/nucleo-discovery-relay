@@ -1,129 +1,148 @@
-# Building the VLAN-patched firmware
+# Building and deploying the relay firmware
 
-**Version control note:** as of 2026-10-14 the patched MicroPython lives
-in a fork on GitHub (`https://github.com/atihauber/micropython`,
-branch `relay/v1.28.0`, branched off the upstream tag `v1.28.0`),
-pinned by this repo as the git submodule `firmware/micropython`. A
-recursive clone of this repo is sufficient to build; there is no
-separate clone and no patch step. The earlier approaches (a hand-applied
-patch, and the never-run full-tree vendoring) are retired -- the change
-itself is described in `firmware-patch/lwipopts-patch.md`.
+How to build the multi-netif firmware, flash it, and put the Python files on
+the board. Design: `../docs/multi-netif-architecture.md`.
+
+## Where the code lives
+
+- **MicroPython fork:** `https://github.com/atihauber/micropython`, branch
+  `relay/v1.28.0` (off the upstream tag `v1.28.0`), pinned by this repo as the
+  git submodule `firmware/micropython`. The fork's changes are small and listed
+  in the architecture doc ("What was built").
+- **User C module:** `../firmware/user-modules/vlan_relay/` (the Python module
+  `vlanrelay`). It lives in this repo, so no symlink or out-of-tree copy is
+  needed any more.
+- **Python:** `relay.py` (the relay), `boot_relay.py` (deployed as `boot.py`),
+  `board_deploy.py` (the deploy tool), `tests/test_relay.py` (host-side tests).
+- **Old single-netif code** (`combined_relay.py`, `arp_keepalive.py`, the old
+  `boot.py`, ...) needs the old firmware and is kept only for rollback, see
+  `legacy-single-netif/README.md`.
 
 ## Prerequisites
 
-- `arm-none-eabi-gcc` toolchain (`gcc-arm-none-eabi` apt package)
-- `stlink-tools` (for flashing)
-- The submodule checked out:
-  ```bash
-  git clone --recurse-submodules https://github.com/atihauber/nucleo-discovery-relay.git
-  # or, in an existing clone:
-  git submodule update --init firmware/micropython
-  ```
-  Do not add `--recursive` to the submodule update: that would fetch all
-  of MicroPython's nested submodules. The build step below fetches only
-  the ones the STM32 port needs.
+- `arm-none-eabi-gcc` (`gcc-arm-none-eabi` apt package)
+- `stlink-tools` (`st-flash`, `st-info`)
+- A Python venv with `mpremote` and `pyserial` (the repo's examples use
+  `~/.venvs/nucleo`)
+- A recursive-enough clone: `git clone --recurse-submodules <repo>` (or
+  `git submodule update --init firmware/micropython` in an existing clone).
+  Do not add `--recursive` to the submodule update: that would fetch all of
+  MicroPython's nested submodules. The build step below fetches only the ones
+  the STM32 port needs.
 
-## The user C module
-
-`vlan_relay.c` / `vlan_relay.h` / `micropython.mk` in `firmware-patch/`
-form a MicroPython "user C module". `USER_C_MODULES` must name a
-directory that contains the module as a subdirectory, so a one-time
-symlink provides that (the zbook needs it too):
-```bash
-mkdir -p ~/Git-projects/mp-user-modules
-ln -s ~/Git-projects/nucleo-discovery-relay/prototype-micropython/firmware-patch \
-  ~/Git-projects/mp-user-modules/vlan_relay
-```
-
-## Building
+## Build
 
 ```bash
-cd ~/Git-projects/nucleo-discovery-relay/firmware/micropython
+cd firmware/micropython
 make -C mpy-cross
 make -C ports/stm32 BOARD=NUCLEO_F429ZI submodules
-make -C ports/stm32 BOARD=NUCLEO_F429ZI USER_C_MODULES=$HOME/Git-projects/mp-user-modules
+make -C ports/stm32 BOARD=NUCLEO_F429ZI \
+    USER_C_MODULES=$PWD/../user-modules -j8
 ```
 
-Note: unlike some third-party STM32 MicroPython porting guides found
-during research, the *official* NUCLEO_F429ZI board definition already
-includes working Ethernet support (confirmed in Phase 1 baseline --
-`network.LAN` worked with zero extra flags on the stock build). The
-`MICROPY_HW_ENABLE_ETH_RMII=1` flag mentioned in some third-party
-guides was NOT needed for the official build and should not be needed
-here either -- only add it if the custom build unexpectedly loses
-Ethernet support that the stock build had.
+`USER_C_MODULES` must name a directory whose subdirectories each contain a
+`micropython.mk`, which is why the module sits in `user-modules/vlan_relay/`.
+The result is `ports/stm32/build-NUCLEO_F429ZI/firmware.hex`. A clean build has
+no warnings.
 
-## Expected friction points (not yet resolved, log outcomes here)
+## Flash
 
-- **Header ordering**: RESOLVED -- built cleanly on first attempt, see
-  PHASE1-VLAN-HOOK-MILESTONE.md. The forward-declaration approach in
-  `vlan_relay.h` worked as hoped.
-- **VLAN_ID() macro**: RESOLVED -- confirmed working via the successful
-  DHCP-over-tagged-VLAN test in PHASE1-VLAN-HOOK-MILESTONE.md.
-- **SRC_USERMOD_C vs SRC_USERMOD_LIB_C**: `vlan_relay.c` now contains
-  `MP_REGISTER_MODULE`/`MP_QSTR_` usage (the `vlanrelay` Python module
-  binding), which means it MUST be listed under `SRC_USERMOD_C` in
-  `micropython.mk`, not `SRC_USERMOD_LIB_C` -- the latter skips qstr
-  scanning and the module would silently fail to appear in Python even
-  though the C code compiles fine. Already fixed in the current
-  `micropython.mk`, documented here in case this file is ever
-  refactored and the distinction gets lost again.
-
-## Testing the vlanrelay Python module (after rebuilding)
-
-Once rebuilt and reflashed with the updated `vlan_relay.c`
-(mailbox + `vlanrelay.set_next_vlan`), verify from the REPL:
-
-```python
-import vlanrelay
-vlanrelay.set_next_vlan(9)      # should succeed silently
-vlanrelay.set_next_vlan(237)    # should succeed silently
-vlanrelay.set_next_vlan(50)     # should raise ValueError (not whitelisted)
+```bash
+cd firmware/micropython/ports/stm32
+st-flash --connect-under-reset --format ihex write build-NUCLEO_F429ZI/firmware.hex
+st-flash --connect-under-reset reset
+st-flash --connect-under-reset reset     # a second one: the first often does not take
 ```
 
-Then confirm the mailbox actually influences transmit behavior: use
-`set_next_vlan(9)` immediately before a `sendto()` and check via the
-switch mirror capture (same tcpdump setup as Phase 1 baseline) that
-the resulting frame is tagged VLAN 9, not 237 -- this is the real
-end-to-end proof that Python now controls per-packet VLAN tagging,
-not just a hardcoded default.
+Gotchas, all learned the hard way:
 
-## Deploying the Python files (read this before flashing)
+- **Flashing erases the board's Python filesystem.** The erase covers the whole
+  address range of the hex file, which includes the filesystem sectors. After
+  every flash the board boots to a bare REPL with default `boot.py`/`main.py`;
+  redeploy the Python files (next section).
+- **Use `--connect-under-reset`.** Once the firmware runs, a plain `st-flash`
+  can fail with "Failed to enter SWD mode".
+- **Keep a rollback image** before flashing: `st-flash read backup.bin
+  0x08000000 0x200000` (about 30 s, halts the board briefly; it includes the
+  filesystem, so a later `st-flash write backup.bin 0x08000000` restores
+  everything).
 
-Flashing firmware with `st-flash` **erases the board's Python filesystem**
-(the erase covers the whole address range of the hex file, which includes
-the filesystem sectors). After every flash the board boots to a bare REPL
-with default `boot.py`/`main.py`, so redeploy everything:
+## Deploy the Python files
 
 ```bash
 cd prototype-micropython
-~/.venvs/nucleo/bin/python board_deploy.py --reset boot.py combined_relay.py arp_keepalive.py
+~/.venvs/nucleo/bin/python board_deploy.py --reset boot_relay.py:boot.py relay.py
 ```
 
-`board_deploy.py` exists because `mpremote cp` does not work on this board:
-writing the internal flash filesystem is slow (about 37 s for the 29 KB
-`combined_relay.py`), mpremote gives up after 10 s, and the aborted writes
-leave orphaned FAT clusters that fill the 95 KiB filesystem. The tool stages
-the file in RAM, writes it in one call with a long timeout and verifies the
-SHA-256. For the same reason `sync_large_file.sh` is obsolete.
+This writes `boot.py` and `relay.py`, checks each file's SHA-256 by reading it
+back, and resets the board so the relay starts. It takes about 25 s.
 
-To get a prompt while the relay is running, `boot.py` re-runs on every normal
-`mpremote` connection (soft reset), so attach with `mpremote connect
-/dev/ttyACM0 resume ...` (no soft reset) or use `board_deploy.py`, which does
-the same. A stock `st-flash reset` can fail with "Failed to enter SWD mode"
-once the firmware is running; use `st-flash --connect-under-reset reset`.
+Why not `mpremote cp`: writing the internal flash filesystem is slow (about
+17 s for the 16 KB `relay.py`), mpremote gives up after 10 s, and the aborted
+writes leave orphaned FAT clusters that fill the 95 KiB filesystem to 0 KiB
+free. `board_deploy.py` stages each file in RAM over the serial line, writes it
+to flash in one call with a long timeout, and verifies it. (`sync_large_file.sh`
+is obsolete for the same reason.)
 
-DHCP now includes address conflict detection (see `lwipopts.h` in the fork),
-so each bind takes about 10 s; `combined_relay.py` waits for it with
-`_dhcp_bind()` (30 s deadline) instead of `lan.ifconfig("dhcp")` (hard 10 s).
+**Watchdog:** off by default, so a REPL session or file copy never gets reset
+under you. Arm it for unattended operation by deploying an empty file named
+`wdt.on`: `board_deploy.py wdt.on`, then reset. An armed watchdog cannot be
+stopped; to work on the board again, flash or deploy with the file removed
+(`mpremote ... rm :wdt.on` needs a REPL, which the watchdog resets away after
+15 s, so reflash instead).
 
-## Flashing the custom build
+## Getting a prompt while the relay runs
 
-Same as the baseline (see PHASE1-BASELINE.md), but from the build
-output directory:
-```bash
-st-flash erase
-st-flash --format ihex write build-NUCLEO_F429ZI/firmware.hex
+`boot.py` re-runs on every normal `mpremote` connection (it soft-resets), and
+then the relay blocks the port. Attach without a soft reset instead:
+`mpremote connect /dev/ttyACM0 resume ...`, or use `board_deploy.py`, which does
+the same. The first Ctrl-C interrupts the relay and leaves you at the REPL. To
+run the relay again from the REPL (netifs already exist):
+
+```python
+import relay
+relay.run()
 ```
-(Adjust path/filename to match whatever the build actually produces --
-check `build-NUCLEO_F429ZI/` after a successful `make`.)
+
+To test routing on a single network (what the hardware tests did), pass routes:
+`relay.run(routes={237: [9], 9: [9]})`. Never leave that on in production.
+
+## Checking it works
+
+- Boot log (serial, `/dev/ttyACM0` at 115200): both VLANs print `bound` within
+  about 10 s (ACD adds about 6 s per lease, but the two run in parallel), then
+  `relay: running`. Every 60 s a `status:` line shows both VLANs' leases and
+  frame counters, the relay's counts, the firmware's drop counters and the free
+  heap.
+- Both addresses answer ping at the same time (the old single-identity firmware
+  could only answer for one).
+- From a PC on the Trusted network, `tests/` has no hardware test, but the
+  scripts used on 2026-10-15 are described in the architecture doc ("Hardware
+  results"): a Jellyfin broadcast and an SSDP `M-SEARCH` sent from the PC with
+  the relay temporarily routed Trusted to Trusted.
+- Host-side tests: `python3 tests/test_relay.py` (no board needed).
+
+## Memory and queue limits worth knowing
+
+All three are set in the fork's `ports/stm32/lwip_inc/lwipopts.h`:
+
+- `MEMP_NUM_UDP_PCB`: lwIP's static pool of UDP sockets. The stock value (4,
+  plus 1 for mDNS) made socket creation fail with `ENOMEM`; it is 21 now.
+- `LWIP_INCOMING_PACKET_QUEUE_LEN`: datagrams a UDP socket holds before Python
+  reads them. The stock value of 4 silently dropped the fifth packet of the
+  NAS's reply burst (the media server's reply); it is 16 now.
+- `PBUF_POOL_SIZE` (32) and `RX_BUF_NUM` (stock 5, in `eth.c`): receive buffers.
+  Searches from more than 5 clients at the same instant overflow the Ethernet
+  DMA ring and lose replies; raising `RX_BUF_NUM` costs 1.5 KB of RAM each.
+- `ARP_QUEUEING`: on, so a burst of replies to a client whose MAC is still
+  being resolved is not reduced to its last packet.
+- `LWIP_DHCP_DOES_ACD_CHECK`: DHCP address conflict detection, on.
+
+## Header ordering note
+
+`vlan_relay.h` forward-declares the lwIP types instead of including their
+headers, because lwIP pulls it in from `lwipopts.h` very early. Keep it that
+way if you add hooks. `micropython.mk` must list `vlan_relay.c` under
+`SRC_USERMOD_C`, not `SRC_USERMOD_LIB_C`: only the former is scanned for the
+`MP_QSTR_` names, and the module would otherwise compile but never appear in
+Python.

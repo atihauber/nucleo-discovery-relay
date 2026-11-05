@@ -1,5 +1,7 @@
 # Phase 1 — Baseline Validation
 
+> **Historical (paths moved 2026-10-15).** The user C module is now `firmware/user-modules/vlan_relay/` (in this repo, no `mp-user-modules` copy or symlink), and the single-netif relay Python (`combined_relay.py`, `arp_keepalive.py`, `sync_large_file.sh`, ...) is in `prototype-micropython/legacy-single-netif/`. See `prototype-micropython/build-instructions.md` for the current build and deploy steps.
+
 Confirms stock, unmodified MicroPython works end-to-end on this board
 before any VLAN-hook patching begins.
 

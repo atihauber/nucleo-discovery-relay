@@ -57,7 +57,7 @@ permission issue.
   switch forwards multicast traffic to the relay's trunk port at all
   (IGMP snooping behavior on the Omada switch is worth checking before
   starting this phase).
-- Not yet implemented. Stub only in `firmware/src/protocols/ssdp_relay.*`.
+- Implemented in `prototype-micropython/relay.py` (relays `M-SEARCH`, forwards every distinct reply for the MX window, drops duplicates; `NOTIFY` announcements are not relayed).
 
 ## Related built-in functionality (checked, not overlapping)
 

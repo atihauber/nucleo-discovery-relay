@@ -1,5 +1,7 @@
 # Orchestrator Design (supersedes the RX auto-swap approach)
 
+> **SUPERSEDED (2026-10-15).** The orchestrator, the job queue, the mailbox and the IRQ critical section described here were built, ran on the board, and have been replaced by one lwIP netif per VLAN (`multi-netif-architecture.md`). The code is in `prototype-micropython/legacy-single-netif/`. This document stays as the record of why the single-netif approach could not be made concurrent (see "Scope decision") and of the interrupt-context findings, which still apply to the receive hook.
+
 **Status: DESIGNED, NOT YET IMPLEMENTED.** The currently-running
 firmware still uses the RX auto-swap hook
 (`LWIP_HOOK_IP4_INPUT`/`vlan_relay_ip4_input_hook()`) and

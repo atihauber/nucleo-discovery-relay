@@ -1,5 +1,7 @@
 # Architecture Reference
 
+> **LEGACY (2026-10-15).** This describes the single-netif firmware (identity table, mailbox, RX auto-swap, ARP keepalive, DHCP bootstrap with interface bounces). The current design is `multi-netif-architecture.md`. Note that section 4a's RX auto-swap hook was reverted long before this (see `orchestrator-design.md`), and the watchdog in section 9 is 15 s, not 8 s; both statements below are kept as history.
+
 A detailed walkthrough of every component in the discovery relay,
 consolidating reasoning scattered across `dual-mac-redesign.md`,
 `n-identity-generalization.md`, `python-c-bridge-design.md`, and

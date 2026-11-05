@@ -1,6 +1,6 @@
 # Multi-netif architecture
 
-**Status: DESIGN PROPOSED (2026-10-14), not implemented.** Supersedes the single-netif orchestrator (`orchestrator-design.md`) once built. Tracked in the private tracker's issues #2 (the rewrite, with the phase checklist) and #1 (DHCP address-conflict detection and success check, which the rewrite alone does not fix), and by the Hobby-board ticket "Relay: multi-netif rewrite + MicroPython fork on GitHub (winter project)". Component diagram: `component-diagram-multi-netif.puml`.
+**Status: IMPLEMENTED and validated on hardware (2026-10-15), including delivery to a real Kids_Media client: the LG TV (198.51.100.109) lists both the DLNA server and the Jellyfin server.** Supersedes the single-netif orchestrator (`orchestrator-design.md`). Tracked in the private tracker's issues #2 (the rewrite) and #1 (DHCP address-conflict detection, which the rewrite alone does not fix), and by the Hobby-board ticket "Relay: multi-netif rewrite + MicroPython fork on GitHub (winter project)". Component diagram: `component-diagram-multi-netif.puml`. Sections below the horizontal rule at the end are the as-built notes and results.
 
 ## Decision
 
@@ -83,3 +83,68 @@ Each phase is flashable on its own and has a rollback. Test setup is the switch-
 | lwIP accepts a unicast packet arriving on netif A that is addressed to netif B's IP (`ip4.c` "walking the list of configured netifs"), so VLANs are not isolated at the IP layer | Register a read-only `LWIP_HOOK_IP4_INPUT` that drops unicast whose destination is not the receiving netif's own IP. It mutates nothing, so it does not repeat the reverted auto-swap hook's mistake. Test with a crafted packet in phase 3 |
 | RAM: a netif plus DHCP struct costs a few hundred bytes each | Negligible against 256 KB |
 | DHCP at boot: no fallback if the server is down | Accepted; watchdog plus lwIP retry |
+
+---
+
+# As built (2026-10-15)
+
+## What was built
+
+| Where | What |
+|---|---|
+| Fork `ports/stm32/eth.c`, `eth.h` | A weak `eth_rx_netif_select()` the Ethernet interrupt calls for every frame (default: the stock netif), and `eth_netif_output` made non-static so extra netifs can share it as `linkoutput`. |
+| Fork `ports/stm32/lwip_inc/lwipopts.h` | The VLAN hooks, plus `LWIP_HOOK_IP4_ROUTE_SRC` and `LWIP_HOOK_IP4_INPUT`; DHCP address conflict detection on; `MEMP_NUM_UDP_PCB` 21; `LWIP_INCOMING_PACKET_QUEUE_LEN` 16; `PBUF_POOL_SIZE` 32; ARP queueing on (8 per unresolved address). |
+| Fork `extmod/modlwip.c` | The UDP/raw receive queue length made overridable (`#ifndef`). |
+| `firmware/user-modules/vlan_relay/` | The module: the strong `eth_rx_netif_select()` (VLAN ID scan in the interrupt, drop on no match), the four lwIP hooks, and the Python API `init()`, `add_netif(vlan, mac, hostname)`, `join_group(vlan, group)`, `status(vlan)`, `stats()`. About 400 lines, with no mutable "current identity". |
+| `prototype-micropython/relay.py` | The relay: allow-listed `ROUTES` and `PROTOCOLS`, one socket per relayed query bound to the target VLAN's own address, replies collected for the protocol's window, duplicates dropped, whole-loop error guard, status line every 60 s. |
+| `prototype-micropython/boot_relay.py` | Deployed as `boot.py`; watchdog only if `/flash/wdt.on` exists. |
+| `prototype-micropython/board_deploy.py` | Reliable file deploy (see `build-instructions.md`). |
+| `prototype-micropython/tests/test_relay.py` | 14 host-side tests of `relay.py` with simulated sockets and clock, including a replay of the SSDP burst captured on the NAS. |
+
+## Where the build differs from the design above
+
+- **No `arp_keepalive`, no orchestrator, no mailbox, no IRQ critical section.** All of it existed to manage one shared identity.
+- **`vlanrelay.init()`** stops the stock netif's DHCP client and brings it down; otherwise `network.LAN().active(True)` leaves a stray client under the hardware MAC (it showed up as a third device in Omada).
+- **Query sockets are per query**, not per route: each relayed query gets its own socket on the target VLAN, so the reply port is the correlation key. Simpler and safer than the pending table sketched earlier.
+- **The reply window is `MX + 0.5 s`** (MX capped at 5 s, default 3 s): servers answer at a random moment within MX and the relay's copy of the query starts a little after the client's.
+- **Multicast joins are done at netif level** (`join_group`), once per client VLAN; sockets just bind `0.0.0.0:<port>`.
+- **A loop guard** ignores queries whose source is one of the relay's own addresses.
+- **Not done:** relaying `NOTIFY` announcements, and the reply cache. Both remain as listed below.
+
+## Hardware results (2026-10-15, NUCLEO-F429ZI on the real network)
+
+| Test | Result |
+|---|---|
+| Both netifs boot | Two DHCP clients with address conflict probing run in parallel: both VLANs bound 9 s after start, whole boot 14 s (the single-netif design took 30 s, sequentially). Same leases as before: `192.0.2.118`, `198.51.100.100`. |
+| Both identities live at once | Ping to `192.0.2.118` from the PC: 8/8, 0.13 ms; the PC's ARP table shows `02:00:00:00:00:a9`. The old firmware answered only for whichever identity was current. |
+| No stray client | The hardware-MAC client (`mpy-stm32`) no longer appears. |
+| Interrupt dispatch | The per-netif receive counters grow on both VLANs; 0 isolation drops, so the read-only filter drops nothing legitimate. |
+| Jellyfin through the relay | A broadcast query from the PC (relay routed Trusted to Trusted for the test) came back as one forwarded reply, the duplicate dropped. 6/6 rounds. |
+| SSDP through the relay | All three distinct devices (two DSM entries and the Synology Media Server) forwarded, the three duplicates dropped. 6/6 rounds. This is the reply the TV needs and the old relay dropped. |
+| Media server answer rate | A controlled loop of 15 searches sent by the board: 11 of 15 answered with the stock socket queue, 15 of 15 with the queue of 16 (the PC: 15 of 15 throughout). |
+| Multicast over time | The relay in test mode answered an SSDP search from the PC every 4 minutes for 40 minutes: 11 of 11 returned all three devices. So the netif keeps its multicast group membership alive (the gateway's IGMP queries are answered, tagged for the right VLAN), which was an open question about snooping on the switch. |
+| Concurrency | Searches sent at the same instant from 1 to 5 clients were all served completely (each client got all three devices, 0 lost); at 6 and above replies start to be lost (8 at once: 5 complete, 3 partial; 10: 4 complete). The same clients got every reply when asking the NAS directly, so the loss is on the board: the Ethernet DMA has only `RX_BUF_NUM` = 5 receive buffers (stock), and ten searches draw about 60 replies in a few milliseconds. A household sends one search at a time (the TV's retries are merged into one), so this is documented, not fixed; each extra buffer would cost 1.5 KB of RAM. |
+| Real Kids_Media client | The LG TV on VLAN 237 (198.51.100.109): its SSDP search was relayed and all three devices forwarded back, its Jellyfin broadcast got a reply, and the TV lists both the DLNA and the Jellyfin server. |
+| Resources | Heap about 66 KB free after collection with the relay running (about 84 KB before the receive pool was enlarged); no errors in the counters. |
+
+## Problems found on the way, and the fixes
+
+1. **lwIP allows only 4 UDP sockets (plus 1 for mDNS).** The DHCP client, mDNS and the relay's listening sockets used them all, so creating a reply socket failed with `ENOMEM` although RAM was plentiful. Pool raised to 21.
+2. **MicroPython's UDP sockets queue only 4 datagrams and drop the rest silently.** One SSDP search draws five replies from the NAS within a millisecond (four DSM entries, then the media server), so the media server's reply, the one that matters, was the fifth and was lost. Queue raised to 16. This also affected the old relay and is the likeliest reason the TV never saw the NAS: it was a build limit, not a relay design flaw alone.
+3. **Window too tight** (exactly MX): fixed with the margin above.
+4. **Failed forwards were marked as done**, and a socket creation failure escaped the handler: both fixed, with regression tests.
+5. **Flashing erases the Python filesystem, and `mpremote cp` cannot write it** (slow internal flash, 10 s timeout, orphaned FAT clusters): `board_deploy.py`.
+6. **The relay read one datagram per socket per pass**, so a reply burst sat in lwIP's few receive buffers. It now drains every waiting datagram, and the receive buffer pool is 32 instead of 16.
+7. **lwIP keeps only the last packet for an address whose MAC is still being resolved** (`ARP_QUEUEING 0`). The relay forwards a burst of replies to a client it usually has not spoken to for minutes. On a wired PC this does not bite (resolving takes about 0.3 ms, less than the relay needs between two forwards; a cold-cache test returned all three replies), but a Wi-Fi client in power-save can take tens of milliseconds to answer an ARP request, and then only the last reply of the burst would survive. ARP queueing (8 packets per unresolved address) is on as a precaution; it could not be tested with a power-saving client from the Trusted side.
+8. **DHCP binds take about 10 s with address conflict probing**, over the old `ifconfig("dhcp")` hard limit of 10 s; the new relay waits for `status()` instead.
+
+## Still open
+
+- **A hardware test kit** for all of the above is in `prototype-micropython/tests/hardware/` (`README.md` there); the results here were produced with it or with its earlier versions.
+- ~~Delivery to a real Kids_Media client~~ **Done (2026-10-15, morning).** The TV's search (198.51.100.109) was relayed to Trusted and all three SSDP devices, including the Synology Media Server, were forwarded back (`ssdp : query 198.51.100.109 -> VLAN 9`, `done: 3 reply(ies) forwarded`), and its Jellyfin broadcast got its reply; the TV shows both servers. Over the first night the board ran about six hours with no errors, a constant free heap (67,216 bytes) and no ping failures.
+- **Address conflict test.** Put the board's last address on the PC (`sudo ip addr add 192.0.2.118/24 dev <interface>`), reset the board and check that it declines it and takes another within about 30 s (`status()` shows `acd_conflicts`). Needs root on the PC.
+- **Watchdog for unattended running**: deploy `wdt.on` (see `build-instructions.md`).
+- **`NOTIFY`**: passive listeners never see the NAS's announcements. Decide deliberately; relaying them would need its own allow-list entry.
+- **Reply cache** (answer from a refreshed cache instead of forwarding each query, for sub-second discovery): not started, as agreed.
+- **NAS side**: DSM's `ssdp` service still advertises a second, useless root device for the `macvlan-shim` address. It does not break the relay (all distinct devices are forwarded, and the TV lists both servers), and it was decided on 2026-10-15 to leave it as it is.
+- **Git**: committed and pushed on 2026-10-15 (fork first, then the relay repo).
