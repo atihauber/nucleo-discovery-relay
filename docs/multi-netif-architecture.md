@@ -138,13 +138,40 @@ Each phase is flashable on its own and has a rollback. Test setup is the switch-
 7. **lwIP keeps only the last packet for an address whose MAC is still being resolved** (`ARP_QUEUEING 0`). The relay forwards a burst of replies to a client it usually has not spoken to for minutes. On a wired PC this does not bite (resolving takes about 0.3 ms, less than the relay needs between two forwards; a cold-cache test returned all three replies), but a Wi-Fi client in power-save can take tens of milliseconds to answer an ARP request, and then only the last reply of the burst would survive. ARP queueing (8 packets per unresolved address) is on as a precaution; it could not be tested with a power-saving client from the Trusted side.
 8. **DHCP binds take about 10 s with address conflict probing**, over the old `ifconfig("dhcp")` hard limit of 10 s; the new relay waits for `status()` instead.
 
+## Reply cache (added 2026-10-15)
+
+The relay answers Kids_Media searches from memory instead of forwarding each one and waiting for the NAS. Built in `prototype-micropython/reply_cache.py` (pure logic, host-tested) and used by `relay.py`.
+
+**Rules**
+- **What is kept:** the NAS's own replies, verbatim, keyed by (search type, USN, VLAN), but only if the reply's description URL (`LOCATION`) points at an address in `SSDP_ALLOW` (`192.0.2.30:50001`, the Synology Media Server). That one list is the policy for which devices Kids may see, and it applies in live mode too: the two DSM "root device" entries (including the `macvlan-shim` one) are never forwarded, cached or announced. Jellyfin's JSON reply is cached the same way (any JSON reply).
+- **Answering:** with a warm cache a Kids search is answered at once from memory and nothing is sent to the NAS. `ssdp:all` returns every entry, a specific type returns just its entry, and a type the NAS does not have (DIAL, Belkin) returns nothing immediately instead of holding a socket open for the whole MX window. A cold cache (just booted, or the server silent) forwards live exactly as before and learns from the replies, so nothing breaks while it fills.
+- **Refreshing:** every 5 minutes the relay asks each server VLAN for everything (`ssdp:all`, and the Jellyfin broadcast) from that VLAN's own address, like a client would. A refresh that finds nothing is retried after 30 s.
+- **Expiry:** an entry not refreshed for two cycles (11 minutes) is dropped, and a `byebye` is announced for it. Entries are tagged with the VLAN they were learned on and only served to client VLANs whose route allows that VLAN.
+- **Passive updates:** the NAS's own `NOTIFY ssdp:alive` refreshes the matching entry (an allowed device the cache does not know triggers an early refresh, at most every 20 s), and its `ssdp:byebye` removes the device at once. The relay therefore joins the SSDP group on the server VLAN as well. Announcements from client VLANs, or from the relay itself, are never used.
+- **Announcing:** each cached device is announced into the client VLANs with `NOTIFY ssdp:alive` (our own `max-age=1800`, the cached `LOCATION`, `NT` and `USN`) every 10 minutes and shortly after it is learned, and with `ssdp:byebye` when it expires or the NAS says goodbye, so clients that only listen find the NAS. Two datagrams per pass of the main loop, so a burst never blocks the relay.
+- **Switches:** `CACHE`, `ANNOUNCE`, `SSDP_ALLOW`, `CACHE_REFRESH_MS`, `ANNOUNCE_MS` in `relay.py`. `relay.run(cache=False)` restores pure live forwarding.
+
+**Results on the board (2026-10-15)**
+
+| Test | Result |
+|---|---|
+| Latency | Jellyfin 1 ms, `upnp:rootdevice` 2 ms, all six `ssdp:all` entries within 2-4 ms (measured from the PC). Before: the media server's reply arrived anywhere from instantly to about a second after the search (up to MX). |
+| Learning | First refresh 3-5 s after boot: Jellyfin 1 reply, SSDP 12 replies (each device answers twice) kept as 6 entries; the two DSM entries filtered. |
+| The real TV | Its searches (198.51.100.109) were answered from the cache: replies for the media-server types, an immediate empty answer for the types the NAS lacks. Confirmed by eye on 2026-10-15: the TV's list of servers appears instantly. |
+| Announcements | Six `ssdp:alive` (one per cached entry) with the right `NT`, `USN`, `LOCATION` and `max-age`, seen from a PC listening on the group. |
+| Burst limit | Kids searches no longer make the NAS answer, so the Ethernet receive-ring limit found earlier (6 or more simultaneous searches) only affects the refresh. |
+| Tests | 19 cache tests (cold, warm, per-type answers, retry merging, expiry and byebye, refresh, empty refresh, NOTIFY in and out, announcements, Jellyfin, route isolation, cache off) and the 14 relay tests, all on the host. |
+
+**Two problems found while building it**
+1. **The 30 KB `relay.py` fragmented the board's heap when compiled there**: a 2 KB receive buffer could not be allocated although 51 KB were free (`memory allocation failed, allocating 2049 bytes` every few seconds). The relay now ships precompiled (`.mpy`, `deploy.sh`), reads datagrams into a 1 KB buffer, and retries once after a collection. With that: no errors, a constant 51 KB free.
+2. **A software reset left the board dead**, which looked like a firmware problem and would have made an armed watchdog harmful. It was caused by the debugger sessions used for development (see `prototype-micropython/build-instructions.md`, "Resets"); once the debug state is cleared, `machine.reset()` and a watchdog reset both recover the relay in about 15 s. `clear_debug.py` does it.
+
 ## Still open
 
 - **A hardware test kit** for all of the above is in `prototype-micropython/tests/hardware/` (`README.md` there); the results here were produced with it or with its earlier versions.
 - ~~Delivery to a real Kids_Media client~~ **Done (2026-10-15, morning).** The TV's search (198.51.100.109) was relayed to Trusted and all three SSDP devices, including the Synology Media Server, were forwarded back (`ssdp : query 198.51.100.109 -> VLAN 9`, `done: 3 reply(ies) forwarded`), and its Jellyfin broadcast got its reply; the TV shows both servers. Over the first night the board ran about six hours with no errors, a constant free heap (67,216 bytes) and no ping failures.
 - **Address conflict test.** Put the board's last address on the PC (`sudo ip addr add 192.0.2.118/24 dev <interface>`), reset the board and check that it declines it and takes another within about 30 s (`status()` shows `acd_conflicts`). Needs root on the PC.
-- **Watchdog for unattended running**: deploy `wdt.on` (see `build-instructions.md`).
-- **`NOTIFY`**: passive listeners never see the NAS's announcements. Decide deliberately; relaying them would need its own allow-list entry.
-- **Reply cache** (answer from a refreshed cache instead of forwarding each query, for sub-second discovery): not started, as agreed.
+- **Watchdog for unattended running**: now known to work (a 2 s test watchdog brought the relay back in about 15 s), provided no debugger session has left the chip halting at reset (see "Resets" in `build-instructions.md`). Arm it by deploying `wdt.on`; an armed watchdog cannot be stopped, so only do it when you are done developing.
+- ~~`NOTIFY` and the reply cache~~ **Done (2026-10-15)**, see "Reply cache" above.
 - **NAS side**: DSM's `ssdp` service still advertises a second, useless root device for the `macvlan-shim` address. It does not break the relay (all distinct devices are forwarded, and the TV lists both servers), and it was decided on 2026-10-15 to leave it as it is.
 - **Git**: committed and pushed on 2026-10-15 (fork first, then the relay repo).

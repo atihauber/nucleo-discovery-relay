@@ -100,13 +100,13 @@ import relay  # noqa: E402
 
 # --- harness ----------------------------------------------------------------
 
-def fresh(routes=None):
+def fresh(routes=None, cache=False, allow=(), announce=False):
     FakeSocket.all.clear()
     JOINED.clear()
     NOW[0] = 100000
     FW[9].update(bound=True, ip="192.0.2.118")
     FW[237].update(bound=True, ip="198.51.100.100")
-    r = relay.Relay(routes=routes)
+    r = relay.Relay(routes=routes, cache=cache, ssdp_allow=allow, announce=announce)
     r.start()
     r.next_refresh = NOW[0] + 10**9
     r.next_status = NOW[0] + 10**9

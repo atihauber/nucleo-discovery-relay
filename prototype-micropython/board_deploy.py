@@ -18,6 +18,10 @@ in ONE call with a long timeout, (4) reads it back and compares the SHA-256.
 Usage:
     ./board_deploy.py [--reset] LOCAL[:REMOTE_NAME] [LOCAL[:REMOTE_NAME] ...]
     ./board_deploy.py --reset boot.py combined_relay.py arp_keepalive.py
+    ./board_deploy.py rm:relay.py rm:reply_cache.py relay.mpy reply_cache.mpy
+
+    rm:NAME    remove NAME from the board first (use it when replacing a .py by
+               its precompiled .mpy: the board prefers the .py if both exist)
 
     --reset    reset the board afterwards so boot.py runs the new files
     PORT env   serial port (default /dev/ttyACM0)
@@ -100,6 +104,11 @@ def main(argv):
     free = run(t, "import os\ns = os.statvfs('/flash')\nprint(s[0] * s[3] // 1024)")
     print("connected to %s, %s KiB free on /flash" % (PORT, free))
     for item in items:
+        if item.startswith("rm:"):
+            name = item[3:]
+            run(t, "try:\n    os.remove('/flash/%s')\n    print('removed')\nexcept OSError:\n    print('absent')" % name)
+            print("  %-22s removed from the board" % name, flush=True)
+            continue
         local, _, remote = item.partition(":")
         deploy(t, local, remote or os.path.basename(local))
     print("files now:", run(t, "print(sorted((f, os.stat('/flash/'+f)[6]) for f in os.listdir('/flash')))"))

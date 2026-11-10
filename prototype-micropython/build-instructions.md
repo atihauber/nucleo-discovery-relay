@@ -12,8 +12,9 @@ the board. Design: `../docs/multi-netif-architecture.md`.
 - **User C module:** `../firmware/user-modules/vlan_relay/` (the Python module
   `vlanrelay`). It lives in this repo, so no symlink or out-of-tree copy is
   needed any more.
-- **Python:** `relay.py` (the relay), `boot_relay.py` (deployed as `boot.py`),
-  `board_deploy.py` (the deploy tool), `tests/test_relay.py` (host-side tests).
+- **Python:** `relay.py` (the relay), `reply_cache.py` (the reply cache),
+  `boot_relay.py` (deployed as `boot.py`), `board_deploy.py` and `deploy.sh` (the
+  deploy tools), `tests/` (host-side tests and a hardware kit).
 - **Old single-netif code** (`combined_relay.py`, `arp_keepalive.py`, the old
   `boot.py`, ...) needs the old firmware and is kept only for rollback, see
   `legacy-single-netif/README.md`.
@@ -24,6 +25,8 @@ the board. Design: `../docs/multi-netif-architecture.md`.
 - `stlink-tools` (`st-flash`, `st-info`)
 - A Python venv with `mpremote` and `pyserial` (the repo's examples use
   `~/.venvs/nucleo`)
+- `mpy-cross` from the fork (`make -C firmware/micropython/mpy-cross`), used by
+  `deploy.sh` to precompile the relay
 - A recursive-enough clone: `git clone --recurse-submodules <repo>` (or
   `git submodule update --init firmware/micropython` in an existing clone).
   Do not add `--recursive` to the submodule update: that would fetch all of
@@ -67,22 +70,57 @@ Gotchas, all learned the hard way:
   filesystem, so a later `st-flash write backup.bin 0x08000000` restores
   everything).
 
+## Resets: after flashing, clear the debug state
+
+A debugger session (`st-flash`, `st-util`) leaves the chip set to halt at reset
+and wait for a debugger, and only a power cycle undoes that. A hard reset
+(`st-flash --connect-under-reset reset`, the black RESET button) still works,
+but a **software reset (`machine.reset()`, `board_deploy.py --reset`, the
+watchdog, a crash) then leaves the board dead**, with no output at all. It looks
+like a firmware hang and is not: tested on 2026-10-15 with the old and the new
+firmware alike, with and without the Ethernet started; once the debug state was
+cleared, `machine.reset()` and a 2 s watchdog both brought the relay back in
+about 15 s.
+
+So after you have finished flashing or reading the board, run once:
+
+```bash
+cd prototype-micropython
+./clear_debug.py          # starts st-util hot-plug, clears DEMCR/DHCSR, detaches; the core keeps running
+```
+
+or power-cycle the board (unplug and replug the USB cable). If the board does not
+come back after a `--reset`, this is why.
+
 ## Deploy the Python files
 
 ```bash
 cd prototype-micropython
-~/.venvs/nucleo/bin/python board_deploy.py --reset boot_relay.py:boot.py relay.py
+./deploy.sh
 ```
 
-This writes `boot.py` and `relay.py`, checks each file's SHA-256 by reading it
-back, and resets the board so the relay starts. It takes about 25 s.
+This compiles `relay.py` and `reply_cache.py` to `.mpy` with the fork's own
+`mpy-cross` (build it once: `make -C firmware/micropython/mpy-cross`), writes
+`boot.py`, `relay.mpy` and `reply_cache.mpy` with `board_deploy.py`, checks each
+file's SHA-256 by reading it back, and resets the board so the relay starts. It
+takes about 25 s. `./deploy.sh --no-reset` only deploys.
 
-Why not `mpremote cp`: writing the internal flash filesystem is slow (about
-17 s for the 16 KB `relay.py`), mpremote gives up after 10 s, and the aborted
-writes leave orphaned FAT clusters that fill the 95 KiB filesystem to 0 KiB
-free. `board_deploy.py` stages each file in RAM over the serial line, writes it
-to flash in one call with a long timeout, and verifies it. (`sync_large_file.sh`
-is obsolete for the same reason.)
+Why `.mpy` and not the source: compiling the 30 KB `relay.py` on the board
+fragments its small heap. With the source on the board a 2 KB receive buffer
+could not be allocated although 51 KB were free ("memory allocation failed,
+allocating 2049 bytes", every few seconds). The precompiled modules have no
+compile garbage, leave the heap in one piece, and are a quarter of the size to
+write to the slow flash. For quick experiments you can still deploy plain
+sources: `board_deploy.py --reset boot_relay.py:boot.py relay.py reply_cache.py`
+(after `rm:relay.mpy rm:reply_cache.mpy`; the board prefers a `.py` over a
+`.mpy`).
+
+Why not `mpremote cp`: writing the internal flash filesystem is slow (about 33 s
+for a 30 KB file), mpremote gives up after 10 s, and the aborted writes leave
+orphaned FAT clusters that fill the 95 KiB filesystem to 0 KiB free.
+`board_deploy.py` stages each file in RAM over the serial line, writes it to
+flash in one call with a long timeout, and verifies it. (`sync_large_file.sh` is
+obsolete for the same reason.)
 
 **Watchdog:** off by default, so a REPL session or file copy never gets reset
 under you. Arm it for unattended operation by deploying an empty file named
@@ -120,7 +158,8 @@ To test routing on a single network (what the hardware tests did), pass routes:
   scripts used on 2026-10-15 are described in the architecture doc ("Hardware
   results"): a Jellyfin broadcast and an SSDP `M-SEARCH` sent from the PC with
   the relay temporarily routed Trusted to Trusted.
-- Host-side tests: `python3 tests/test_relay.py` (no board needed).
+- Host-side tests: `python3 tests/test_relay.py` and `python3 tests/test_cache.py`
+  (no board needed).
 
 ## Memory and queue limits worth knowing
 

@@ -13,16 +13,26 @@ no holds:
   * ROUTES is the allow-list: which VLANs a client VLAN may discover. A
     query from a VLAN that is not a key, or that is not in the allowed list,
     is dropped, as is anything that is not a recognised query payload.
-  * For each allowed target VLAN the query is re-sent from a NEW socket
-    bound to that VLAN's own address (the firmware routes by source
-    address). The server's replies come back to that socket's port, so each
-    pending request has its own private reply channel: replies cannot be
-    attributed to the wrong client, and concurrent clients do not wait for
-    each other.
-  * Every reply is forwarded to the client from a socket bound to the
-    client VLAN's address, until the protocol's window ends (the SSDP MX
-    value, capped). Exact duplicates (same USN and LOCATION for SSDP) are
-    dropped.
+  * ANSWERING FROM THE CACHE. When the reply cache is warm, the query is
+    answered at once from memory (reply_cache.py) and nothing is sent to the
+    servers. The cache is filled by live replies, refreshed from the server
+    VLANs every CACHE_REFRESH_MS, kept alive by the servers' own NOTIFY
+    announcements, and an entry that was not refreshed for two cycles is
+    dropped (and a byebye announced).
+  * LIVE FORWARDING. When the cache is cold (just booted, or the server has
+    been silent), the query is re-sent from a NEW socket bound to the target
+    VLAN's own address (the firmware routes by source address). The server's
+    replies come back to that socket's port, so each pending request has its
+    own private reply channel: replies cannot be attributed to the wrong
+    client, and concurrent clients do not wait for each other. Every reply is
+    forwarded until the protocol's window ends (the SSDP MX value plus a
+    margin); exact duplicates are dropped. The replies also fill the cache.
+  * SSDP_ALLOW is the policy for which devices a client may see, in cached and
+    live mode alike: a reply is only kept or forwarded if its description URL
+    points at an allowed host and port.
+  * ANNOUNCING. The cached devices are announced into the client VLANs with
+    NOTIFY ssdp:alive (periodically, and when a device is learned), and with
+    ssdp:byebye when one disappears, so clients that only listen find them.
 
 Run from boot_relay.py (deployed as boot.py), or from the REPL:
     import network, vlanrelay, relay
@@ -37,6 +47,7 @@ import socket
 import select
 import time
 import vlanrelay
+import reply_cache as rc
 
 # --- Configuration ----------------------------------------------------------
 
@@ -55,18 +66,45 @@ ROUTES = {
     237: [9],
 }
 
+# Which devices a client VLAN may see: (host, port) of the device description
+# URL (LOCATION) in an SSDP reply, as bytes. Replies pointing anywhere else
+# are not forwarded, cached or announced. Empty = anything. This is the
+# Synology Media Server on the NAS; the NAS's own DSM "root device" entries
+# (port 5000) are deliberately left out.
+SSDP_ALLOW = ((b"192.0.2.30", b"50001"),)
+
+# Reply cache.
+CACHE = True                        # False: always forward live, never answer from memory
+CACHE_REFRESH_MS = 5 * 60 * 1000    # ask the servers for everything this often
+CACHE_RETRY_MS = 30 * 1000          # after a refresh that found nothing, ask again this soon
+CACHE_EXPIRE_MS = 2 * CACHE_REFRESH_MS + 60 * 1000   # two missed refreshes (+ margin)
+ANNOUNCE = True                     # announce cached devices into the client VLANs
+ANNOUNCE_MS = 10 * 60 * 1000        # ssdp:alive period
+ANNOUNCE_MAX_AGE = 1800             # max-age (s) put in our announcements
+
+# What the refresh asks the servers.
+REFRESH_QUERY = {
+    "ssdp": (b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
+             b'MAN: "ssdp:discover"\r\nMX: 3\r\nST: ssdp:all\r\n'
+             b'USER-AGENT: discovery-relay\r\n\r\n'),
+    "jellyfin": b"who is JellyfinServer?",
+}
+SSDP_DEST = ("239.255.255.250", 1900)
+
 # Set True (or relay.DEBUG = True from the REPL) to print every datagram a
 # relayed query's socket receives, with its source address.
 DEBUG = False
 
 # Limits.
-MAX_PENDING = 12            # concurrent relayed queries (one socket each)
+MAX_PENDING = 12            # concurrent queries (one socket each), live and refresh
 DEDUP_MS = 1500             # an identical query from the same client is a retry
 BIND_TIMEOUT_MS = 60000     # how long to wait for the first DHCP leases
-REFRESH_MS = 2000           # how often to re-read netif addresses
+NETIF_POLL_MS = 2000        # how often to re-read netif addresses
 STATUS_MS = 60000           # how often to print a status line
 SELECT_S = 0.5              # select() timeout; the watchdog is fed every pass
 MAX_DRAIN = 24              # datagrams read from one socket per pass
+RECV_SIZE = 1024            # largest datagram read (SSDP and Jellyfin ones are under 600 bytes)
+SEND_PER_PASS = 2           # announcements sent per pass of the main loop
 
 
 SSDP_MARGIN_MS = 500
@@ -109,7 +147,7 @@ def _same(data):
 # The explicit, auditable list of what this relay will forward. Nothing
 # outside it is ever relayed: no fallback path, no "relay anything on these
 # ports". To allow a third protocol add an entry here.
-#   name      logging only
+#   name      logging only (and the cache's protocol tag)
 #   port      UDP port clients send queries to (and servers answer on)
 #   dest      where a relayed query is sent on the target VLAN
 #   group     multicast group to join on each client VLAN (None: broadcast)
@@ -185,10 +223,12 @@ class Vlan:
 
 
 class Pending:
-    """One relayed query: its private socket on the target VLAN and the
-    client waiting for replies."""
+    """One query in flight: its private socket on the target VLAN. For a
+    client query (purpose "relay") also the client waiting for replies; for a
+    cache refresh (purpose "refresh") there is no client."""
 
-    def __init__(self, sock, proto, client, client_vlan, target_vlan, deadline, qkey, now):
+    def __init__(self, sock, proto, client, client_vlan, target_vlan, deadline,
+                 qkey, now, purpose="relay"):
         self.sock = sock
         self.proto = proto
         self.client = client
@@ -197,21 +237,37 @@ class Pending:
         self.deadline = deadline
         self.qkey = qkey
         self.started = now
+        self.purpose = purpose
         self.seen = set()
-        self.forwarded = 0
+        self.forwarded = 0   # relay: replies forwarded; refresh: replies kept
         self.received = 0
 
 
 class Relay:
-    def __init__(self, wdt=None, routes=None):
+    def __init__(self, wdt=None, routes=None, cache=None, ssdp_allow=None,
+                 announce=None):
         self.wdt = wdt
         self.routes = ROUTES if routes is None else routes
+        self.cache_enabled = CACHE if cache is None else cache
+        self.announce_enabled = ANNOUNCE if announce is None else announce
         self.vlans = {vid: Vlan(vid) for vid, _ in VLANS}
         self.listen = {}      # socket -> protocol
         self.pending = {}     # socket -> Pending
         self.recent = {}      # (client ip, port, query hash) -> ticks of last sighting
-        self.counts = {"queries": 0, "relayed": 0, "replies": 0, "dups": 0,
-                       "dropped": 0, "errors": 0}
+        self.ssdp_cache = rc.SsdpCache(
+            SSDP_ALLOW if ssdp_allow is None else ssdp_allow, CACHE_EXPIRE_MS)
+        self.jf_cache = rc.ReplyCache(CACHE_EXPIRE_MS)
+        # VLANs that hold the servers (targets of any route) and VLANs that
+        # hold clients (sources of a route).
+        self.server_vlans = sorted(set(t for ts in self.routes.values() for t in ts))
+        self.client_vlans = sorted(self.routes)
+        self.cache_due = {}   # protocol name -> ticks when the next refresh starts
+        self.last_ssdp_refresh = time.ticks_add(time.ticks_ms(), -60000)
+        self.next_announce = None
+        self.outbox = []      # (vlan id, datagram) announcements waiting to be sent
+        self.counts = {"queries": 0, "relayed": 0, "cached": 0, "replies": 0,
+                       "dups": 0, "dropped": 0, "filtered": 0, "refreshes": 0,
+                       "announced": 0, "errors": 0}
 
     # -- startup -------------------------------------------------------------
 
@@ -250,9 +306,14 @@ class Relay:
         self.join_groups()
 
     def join_groups(self):
-        # A client VLAN's netif must be a member of each multicast group,
-        # or lwIP drops the group's traffic before any socket sees it.
-        for vid in self.routes:
+        # A VLAN's netif must be a member of each multicast group, or lwIP
+        # drops the group's traffic before any socket sees it: the client
+        # VLANs for the clients' searches, and (with the cache) the server
+        # VLANs for the servers' NOTIFY announcements.
+        vids = set(self.routes)
+        if self.cache_enabled:
+            vids.update(self.server_vlans)
+        for vid in sorted(vids):
             v = self.vlans.get(vid)
             if v is None or not v.bound or v.joined:
                 continue
@@ -279,7 +340,8 @@ class Relay:
 
     def reply_socket(self, vlan):
         # One socket per VLAN, bound to its own address, for forwarding
-        # replies to clients. Recreated if the lease changed the address.
+        # replies to clients and for announcements. Recreated if the lease
+        # changed the address.
         if vlan.reply_sock is not None and vlan.reply_ip != vlan.ip:
             vlan.reply_sock.close()
             vlan.reply_sock = None
@@ -297,10 +359,41 @@ class Relay:
             pass
         self.pending.pop(p.sock, None)
 
+    def open_query(self, proto, data, target, now, window, client=None,
+                   client_vlan=None, qkey=None, purpose="relay"):
+        """Sends `data` from a new socket bound to the target VLAN's address
+        and registers it to collect replies. Returns True, or False (counted
+        and logged) if the table is full or the send failed."""
+        if len(self.pending) >= MAX_PENDING:
+            self.counts["dropped"] += 1
+            print(proto["name"], ": too many queries in flight, dropped",
+                  client[0] if client else "cache refresh")
+            return False
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if proto["group"] is None:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.bind((target.ip, 0))
+            s.setblocking(False)
+            s.sendto(data, (proto["dest"], proto["port"]))
+        except OSError as e:
+            if s is not None:
+                s.close()
+            self.counts["errors"] += 1
+            print(proto["name"], ": could not query VLAN", target.vid, "-", e)
+            return False
+        self.pending[s] = Pending(s, proto, client, client_vlan, target,
+                                  time.ticks_add(now, window), qkey, now, purpose)
+        return True
+
     # -- query path ----------------------------------------------------------
 
     def on_query(self, proto, data, addr):
         src_ip, src_port = addr[0], addr[1]
+        if proto["name"] == "ssdp" and data[:6] == b"NOTIFY":
+            self.on_notify(data, src_ip)
+            return
         if not proto["is_query"](data):
             return  # not a recognised query: dropped, never forwarded
         if self.own_ip(src_ip):
@@ -319,36 +412,113 @@ class Relay:
         if last is not None and time.ticks_diff(now, last) < DEDUP_MS:
             return  # a retry of a query already being served
         self.recent[qkey] = now
+        client = (src_ip, src_port)
+        if self.serve_cached(proto, data, src, targets, client, now):
+            return
         window = proto["window"](data)
         for vid in targets:
             target = self.vlans.get(vid)
             if target is None or not target.bound:
                 continue
-            if len(self.pending) >= MAX_PENDING:
-                self.counts["dropped"] += 1
-                print(proto["name"], ": too many pending queries, dropped",
-                      src_ip)
-                return
-            s = None
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                if proto["group"] is None:
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                s.bind((target.ip, 0))
-                s.setblocking(False)
-                s.sendto(data, (proto["dest"], proto["port"]))
-            except OSError as e:
-                if s is not None:
-                    s.close()
-                self.counts["errors"] += 1
-                print(proto["name"], ": could not relay to VLAN", vid, "-", e)
+            if not self.open_query(proto, data, target, now, window, client,
+                                   src, qkey):
                 continue
-            self.pending[s] = Pending(
-                s, proto, (src_ip, src_port), src, target,
-                time.ticks_add(now, window), qkey, now)
             self.counts["relayed"] += 1
             print(proto["name"], ": query", src_ip, "-> VLAN", vid,
-                  "(window", window, "ms)")
+                  "(live, window", window, "ms)")
+
+    def serve_cached(self, proto, data, src, targets, client, now):
+        """Answers a client query from memory. Returns False when the cache
+        is cold for this client's targets (the query is then forwarded live).
+        A warm cache with nothing matching answers with nothing, which is
+        correct: it holds everything the allowed servers have."""
+        if not self.cache_enabled:
+            return False
+        if proto["name"] == "ssdp":
+            if not self.ssdp_cache.fresh(now, targets):
+                return False
+            st = rc.parse_headers(data).get(b"ST", b"")
+            replies = [e.raw for e in self.ssdp_cache.match(st, now, targets)]
+        else:
+            replies = self.jf_cache.fresh(now, targets)
+            if not replies:
+                return False
+        sock = self.reply_socket(src)
+        sent = 0
+        for raw in replies:
+            try:
+                sock.sendto(raw, client)
+                sent += 1
+            except OSError as e:
+                self.counts["errors"] += 1
+                print(proto["name"], ": could not answer", client[0], "-", e)
+                break
+        self.counts["cached"] += 1
+        self.counts["replies"] += sent
+        print(proto["name"], ": query", client[0], "answered from cache,",
+              sent, "reply(ies)")
+        return True
+
+    # -- notify path ---------------------------------------------------------
+
+    def on_notify(self, data, src_ip):
+        """A server's own announcement, heard on a server VLAN: refresh the
+        cache from it. Announcements from client VLANs are never used."""
+        if not self.cache_enabled or self.own_ip(src_ip):
+            return
+        src = self.vlan_of(src_ip)
+        if src is None or src.vid not in self.server_vlans:
+            return
+        h = rc.parse_headers(data)
+        usn = h.get(b"USN")
+        nts = h.get(b"NTS")
+        if not usn:
+            return
+        now = time.ticks_ms()
+        if nts == b"ssdp:alive":
+            if not self.ssdp_cache.allowed(h):
+                return
+            if self.ssdp_cache.alive(usn, now, src.vid) == 0:
+                # An allowed device we do not know: learn it properly (and
+                # not more often than every 20 s, whatever it announces).
+                due = self.cache_due.get("ssdp")
+                soon = time.ticks_add(now, 1000)
+                if due is None or time.ticks_diff(due, soon) > 0:
+                    if time.ticks_diff(now, self.last_ssdp_refresh) > 20000:
+                        self.cache_due["ssdp"] = soon
+        elif nts == b"ssdp:byebye":
+            for e in self.ssdp_cache.remove_usn(usn, src.vid):
+                print("ssdp : byebye from", src_ip, "-", e.usn[:48])
+                self.queue_byebye(e)
+
+    # -- announcements -------------------------------------------------------
+
+    def queue_alive(self, now):
+        for e in self.ssdp_cache.fresh(now):
+            if e.vid in self.server_vlans:
+                for vid in self.client_vlans:
+                    self.outbox.append((vid, rc.notify_alive(e, ANNOUNCE_MAX_AGE)))
+
+    def queue_byebye(self, e):
+        if not self.announce_enabled:
+            return
+        for vid in self.client_vlans:
+            self.outbox.append((vid, rc.notify_byebye(e)))
+
+    def send_outbox(self):
+        for _ in range(SEND_PER_PASS):
+            if not self.outbox:
+                return
+            vid, payload = self.outbox.pop(0)
+            v = self.vlans.get(vid)
+            if v is None or not v.bound:
+                continue
+            try:
+                self.reply_socket(v).sendto(payload, SSDP_DEST)
+                self.counts["announced"] += 1
+            except OSError as e:
+                self.counts["errors"] += 1
+                print("ssdp : could not announce on VLAN", vid, "-", e)
 
     # -- reply path ----------------------------------------------------------
 
@@ -359,6 +529,20 @@ class Relay:
         if not p.proto["is_reply"](data):
             return
         p.received += 1
+        now = time.ticks_ms()
+        vid = p.target_vlan.vid
+        if p.proto["name"] == "ssdp":
+            if not self.ssdp_cache.allowed_reply(data):
+                self.counts["filtered"] += 1
+                return  # a device this client VLAN may not see
+            if self.cache_enabled:
+                if self.ssdp_cache.learn(data, now, vid):
+                    self.schedule_announce(now)
+        elif self.cache_enabled:
+            self.jf_cache.learn(data, now, vid)
+        if p.purpose == "refresh":
+            p.forwarded += 1
+            return
         key = p.proto["key"](data)
         if key in p.seen:
             self.counts["dups"] += 1
@@ -375,16 +559,67 @@ class Relay:
         p.forwarded += 1
         self.counts["replies"] += 1
 
+    def schedule_announce(self, now):
+        if self.announce_enabled:
+            soon = time.ticks_add(now, 1000)
+            if self.next_announce is None or time.ticks_diff(self.next_announce, soon) > 0:
+                self.next_announce = soon
+
     def expire(self, now):
         for p in list(self.pending.values()):
             if time.ticks_diff(now, p.deadline) >= 0:
-                print(p.proto["name"], ": query from", p.client[0],
-                      "done:", p.forwarded, "reply(ies) forwarded,",
-                      p.received - p.forwarded, "duplicate(s)")
+                if p.purpose == "refresh":
+                    print(p.proto["name"], ": cache refresh from VLAN",
+                          p.target_vlan.vid, "-", p.forwarded,
+                          "reply(ies) kept, cache has",
+                          self.cache_size(p.proto["name"]), "entries")
+                    if p.forwarded == 0:
+                        # Nothing answered: look again soon, not in 5 minutes.
+                        self.cache_due[p.proto["name"]] = time.ticks_add(now, CACHE_RETRY_MS)
+                else:
+                    print(p.proto["name"], ": query from", p.client[0],
+                          "done:", p.forwarded, "reply(ies) forwarded,",
+                          p.received - p.forwarded, "duplicate(s)")
                 self.close(p)
+        if self.cache_enabled:
+            for e in self.ssdp_cache.expire(now):
+                print("ssdp : cache entry expired -", e.usn[:48])
+                self.queue_byebye(e)
+            self.jf_cache.expire(now)
         for k in list(self.recent):
             if time.ticks_diff(now, self.recent[k]) > DEDUP_MS * 4:
                 del self.recent[k]
+
+    def cache_size(self, name):
+        return len(self.ssdp_cache.entries) if name == "ssdp" else len(self.jf_cache.items)
+
+    # -- cache refresh -------------------------------------------------------
+
+    def refresh_cache(self, now):
+        """Starts the periodic refresh: ask each server VLAN for everything,
+        like a client would, and keep what the allowed devices answer."""
+        if not self.cache_enabled:
+            return
+        for proto in PROTOCOLS:
+            name = proto["name"]
+            due = self.cache_due.get(name)
+            if due is None or time.ticks_diff(now, due) < 0:
+                continue
+            query = REFRESH_QUERY[name]
+            started = 0
+            for vid in self.server_vlans:
+                target = self.vlans.get(vid)
+                if target is None or not target.bound:
+                    continue
+                if self.open_query(proto, query, target, now, proto["window"](query),
+                                   purpose="refresh"):
+                    started += 1
+            self.cache_due[name] = time.ticks_add(
+                now, CACHE_REFRESH_MS if started else CACHE_RETRY_MS)
+            if name == "ssdp":
+                self.last_ssdp_refresh = now
+            if started:
+                self.counts["refreshes"] += 1
 
     # -- main loop -----------------------------------------------------------
 
@@ -394,10 +629,13 @@ class Relay:
         for v in self.vlans.values():
             parts.append("v%d %s rx=%d" % (v.vid, v.ip if v.bound else "UNBOUND", v.rx))
         c = self.counts
-        return "status: %s | pending=%d q=%d relayed=%d replies=%d dups=%d dropped=%d errors=%d | fw %s | heap free %d" % (
-            " ".join(parts), len(self.pending), c["queries"], c["relayed"],
-            c["replies"], c["dups"], c["dropped"], c["errors"], vlanrelay.stats(),
-            gc.mem_free())
+        return ("status: %s | pending=%d q=%d cached=%d live=%d replies=%d dups=%d "
+                "filtered=%d dropped=%d errors=%d | cache ssdp=%d jellyfin=%d "
+                "refreshes=%d announced=%d | fw %s | heap free %d") % (
+            " ".join(parts), len(self.pending), c["queries"], c["cached"],
+            c["relayed"], c["replies"], c["dups"], c["filtered"], c["dropped"],
+            c["errors"], len(self.ssdp_cache.entries), len(self.jf_cache.items),
+            c["refreshes"], c["announced"], vlanrelay.stats(), gc.mem_free())
 
     def step(self):
         now = time.ticks_ms()
@@ -405,13 +643,20 @@ class Relay:
             for v in self.vlans.values():
                 v.refresh()
             self.join_groups()
-            self.next_refresh = time.ticks_add(now, REFRESH_MS)
+            self.next_refresh = time.ticks_add(now, NETIF_POLL_MS)
             if not self.pending:
                 gc.collect()  # idle: collect now rather than mid-reply
         if time.ticks_diff(now, self.next_status) >= 0:
             print(self.status_line())
             self.next_status = time.ticks_add(now, STATUS_MS)
         self.expire(now)
+        self.refresh_cache(now)
+        if (self.announce_enabled and self.cache_enabled
+                and self.next_announce is not None
+                and time.ticks_diff(now, self.next_announce) >= 0):
+            self.queue_alive(now)
+            self.next_announce = time.ticks_add(now, ANNOUNCE_MS)
+        self.send_outbox()
         socks = list(self.listen) + list(self.pending)
         readable, _, _ = select.select(socks, [], [], SELECT_S)
         self.feed()
@@ -426,12 +671,21 @@ class Relay:
             # it is read.
             for _ in range(MAX_DRAIN):
                 try:
-                    data, addr = s.recvfrom(2048)
+                    try:
+                        data, addr = s.recvfrom(RECV_SIZE)
+                    except MemoryError:
+                        # No free block big enough (a fragmented heap): collect
+                        # and try once more; the datagram stays queued if not.
+                        gc.collect()
+                        data, addr = s.recvfrom(RECV_SIZE)
                 except OSError as e:
                     if e.args and e.args[0] == errno.EAGAIN:
                         break
                     self.counts["errors"] += 1
                     print("relay: socket error:", e)
+                    break
+                except MemoryError:
+                    self.counts["errors"] += 1
                     break
                 try:
                     if proto is not None:
@@ -445,10 +699,17 @@ class Relay:
     def run(self):
         self.start()
         now = time.ticks_ms()
-        self.next_refresh = time.ticks_add(now, REFRESH_MS)
+        self.next_refresh = time.ticks_add(now, NETIF_POLL_MS)
         self.next_status = time.ticks_add(now, STATUS_MS)
+        self.last_ssdp_refresh = time.ticks_add(now, -60000)
+        if self.cache_enabled:
+            for proto in PROTOCOLS:
+                self.cache_due[proto["name"]] = time.ticks_add(now, 1000)
+        if self.announce_enabled and self.cache_enabled:
+            self.next_announce = time.ticks_add(now, ANNOUNCE_MS)
         print("relay: running (", ", ".join(
-            "%s:%d" % (p["name"], p["port"]) for p in PROTOCOLS), ")")
+            "%s:%d" % (p["name"], p["port"]) for p in PROTOCOLS),
+            ") cache", "on" if self.cache_enabled else "off")
         while True:
             try:
                 self.step()
@@ -461,5 +722,5 @@ class Relay:
                 time.sleep_ms(500)
 
 
-def run(wdt=None, routes=None):
-    Relay(wdt, routes).run()
+def run(wdt=None, routes=None, cache=None, ssdp_allow=None, announce=None):
+    Relay(wdt, routes, cache, ssdp_allow, announce).run()

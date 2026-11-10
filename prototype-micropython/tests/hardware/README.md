@@ -18,8 +18,9 @@ replies from the relay's own address are the forwarded ones.
    ```
 3. From the PC (`MY_IP` from `ip -4 -br addr`):
    ```bash
-   python3 pc_checks.py MY_IP once          # expect: Jellyfin 1 reply, SSDP 3 devices
-   python3 pc_checks.py MY_IP burst 5       # expect: 5 complete (6 and up lose replies, see the architecture doc)
+   python3 pc_checks.py MY_IP once          # expect: Jellyfin 1 reply, rootdevice 1 entry, ssdp:all 6 entries, each within a few ms once the cache is warm
+   python3 pc_checks.py MY_IP burst 5       # expect: 5 complete (with the cache even more: the NAS is not asked)
+   python3 pc_checks.py MY_IP listen 60     # the relay's NOTIFY announcements (restart the relay to provoke them)
    python3 pc_checks.py MY_IP soak 11 240   # a search every 4 min for 40 min: multicast must keep arriving
    ```
 4. `board.log` shows each relayed query and how many replies were forwarded.
