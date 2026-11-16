@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Runs the relay's checks before `git push` and aborts the push if one fails:
+#   1. the host-side Python tests (about 1 s),
+#   2. a MicroPython syntax check of the board-side files with the fork's
+#      mpy-cross (CPython accepts code the board's MicroPython rejects),
+#   3. the firmware build with zero warnings, ONLY when the push touches
+#      firmware/ (the C module, or the pointer to the MicroPython fork).
+# Bypass in a pinch with `git push --no-verify` (not recommended), or skip just
+# the build with `SKIP_FIRMWARE_BUILD=1 git push`.
+#
+# A missing tool never blocks a push: the step is skipped with a hint, like
+# pytemplate's hook.
+#
+# Not active by default -- git only looks in .git/hooks, which isn't tracked.
+# Enable it once per clone with:
+#   git config core.hooksPath .githooks
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# git feeds one line per ref being pushed on stdin:
+#   <local ref> <local sha> <remote ref> <remote sha>
+# Read it first, before anything else can consume it.
+touches_firmware=0
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_sha" = "$zero" ] && continue                      # deleting a ref
+    if [ "$remote_sha" = "$zero" ]; then                        # new ref: check everything
+        touches_firmware=1
+    elif ! changed=$(git diff --name-only "$remote_sha" "$local_sha" -- firmware/ 2>/dev/null); then
+        touches_firmware=1                                      # cannot compare: be safe
+    elif [ -n "$changed" ]; then
+        touches_firmware=1
+    fi
+done
+
+blocked() {
+    echo "" >&2
+    echo "pre-push: BLOCKED -- $1 Fix it, or 'git push --no-verify' to override." >&2
+    exit 1
+}
+
+# --- 1. host-side Python tests ---------------------------------------------
+if command -v python3 >/dev/null 2>&1; then
+    echo "pre-push: running the host-side tests..."
+    for t in prototype-micropython/tests/test_relay.py prototype-micropython/tests/test_cache.py; do
+        if ! out=$(PYTHONDONTWRITEBYTECODE=1 python3 "$t" 2>&1); then
+            echo "$out" | tail -25 >&2
+            blocked "$t failed."
+        fi
+    done
+else
+    echo "pre-push: python3 not found -- skipping the Python tests." >&2
+fi
+
+# --- 2. MicroPython syntax check --------------------------------------------
+MPY_CROSS=firmware/micropython/mpy-cross/build/mpy-cross
+if [ -x "$MPY_CROSS" ]; then
+    echo "pre-push: checking the board-side files with mpy-cross..."
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    for f in prototype-micropython/relay.py prototype-micropython/reply_cache.py prototype-micropython/boot_relay.py; do
+        if ! out=$("$MPY_CROSS" -o "$tmp/check.mpy" "$f" 2>&1); then
+            echo "$out" >&2
+            blocked "mpy-cross rejected $f (MicroPython cannot compile it)."
+        fi
+    done
+else
+    echo "pre-push: mpy-cross not built -- skipping the MicroPython syntax check" >&2
+    echo "          (make -C firmware/micropython/mpy-cross)." >&2
+fi
+
+# --- 3. firmware build (only when firmware/ is part of the push) -------------
+if [ "$touches_firmware" = 0 ]; then
+    echo "pre-push: no change under firmware/ -- skipping the firmware build."
+elif [ "${SKIP_FIRMWARE_BUILD:-0}" = 1 ]; then
+    echo "pre-push: SKIP_FIRMWARE_BUILD=1 -- skipping the firmware build."
+elif ! command -v arm-none-eabi-gcc >/dev/null 2>&1; then
+    echo "pre-push: arm-none-eabi-gcc not found -- skipping the firmware build" >&2
+    echo "          (sudo apt install gcc-arm-none-eabi)." >&2
+elif [ ! -x "$MPY_CROSS" ]; then
+    echo "pre-push: mpy-cross not built -- skipping the firmware build." >&2
+elif [ ! -f firmware/micropython/lib/lwip/src/core/ipv4/ip4.c ] || [ ! -d firmware/micropython/lib/stm32lib/CMSIS ]; then
+    echo "pre-push: MicroPython's nested submodules are missing -- skipping the firmware build" >&2
+    echo "          (make -C firmware/micropython/ports/stm32 BOARD=NUCLEO_F429ZI submodules)." >&2
+else
+    echo "pre-push: building the firmware (incremental; slower after a C change)..."
+    if ! out=$(make -C firmware/micropython/ports/stm32 BOARD=NUCLEO_F429ZI \
+            USER_C_MODULES="$PWD/firmware/user-modules" -j"$(nproc)" </dev/null 2>&1); then
+        echo "$out" | tail -40 >&2
+        blocked "the firmware build failed."
+    fi
+    # The build is warning-free; keep it that way. (An incremental build only
+    # prints warnings for the files it recompiled, which is what changed.)
+    if echo "$out" | grep -q 'warning:'; then
+        echo "$out" | grep -B1 -A3 'warning:' | head -40 >&2
+        blocked "the firmware build produced warnings."
+    fi
+    echo "pre-push: firmware builds, no warnings."
+fi
+
+echo "pre-push: all checks passed."

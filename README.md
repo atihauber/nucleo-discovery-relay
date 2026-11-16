@@ -43,6 +43,20 @@ REPL/file access, Phase 1), and PlatformIO via VS Code (Phase 2, C
 firmware). See `prototype-micropython/PHASE1-BASELINE.md` for the exact
 setup steps and gotchas encountered getting this running.
 
+**Local pre-push hook** -- `.githooks/pre-push` runs the host-side Python tests
+(`prototype-micropython/tests/`), compiles the board-side files with the fork's
+`mpy-cross`, and, only when the push touches `firmware/`, builds the firmware
+with zero warnings, before `git push` leaves your machine. It aborts the push
+if anything fails. Not active by default -- enable it once per clone:
+```bash
+git config core.hooksPath .githooks
+```
+Override in a pinch with `git push --no-verify`, or skip just the build with
+`SKIP_FIRMWARE_BUILD=1 git push`. A missing tool (`arm-none-eabi-gcc`, the built
+`mpy-cross`, MicroPython's nested submodules) skips that step with a hint instead
+of blocking. The hardware tests (`prototype-micropython/tests/hardware/`) need the
+board and stay manual.
+
 ## Status
 
 Multi-netif firmware built and validated on hardware (2026-10-15): one lwIP
