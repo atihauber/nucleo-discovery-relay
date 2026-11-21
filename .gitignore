@@ -1,3 +1,4 @@
 *.hex
 *.dfu
 *.bin
+__pycache__/

@@ -13,7 +13,7 @@ the board. Design: `../docs/multi-netif-architecture.md`.
   `vlanrelay`). It lives in this repo, so no symlink or out-of-tree copy is
   needed any more.
 - **Python:** `relay.py` (the relay), `reply_cache.py` (the reply cache),
-  `boot_relay.py` (deployed as `boot.py`), `board_deploy.py` and `deploy.sh` (the
+  `heartbeat.py` (the MQTT heartbeat), `boot_relay.py` (deployed as `boot.py`), `board_deploy.py` and `deploy.sh` (the
   deploy tools), `tests/` (host-side tests and a hardware kit).
 - **Old single-netif code** (`combined_relay.py`, `arp_keepalive.py`, the old
   `boot.py`, ...) needs the old firmware and is kept only for rollback, see
@@ -99,11 +99,20 @@ cd prototype-micropython
 ./deploy.sh
 ```
 
-This compiles `relay.py` and `reply_cache.py` to `.mpy` with the fork's own
-`mpy-cross` (build it once: `make -C firmware/micropython/mpy-cross`), writes
-`boot.py`, `relay.mpy` and `reply_cache.mpy` with `board_deploy.py`, checks each
+This compiles `relay.py`, `reply_cache.py` and `heartbeat.py` to `.mpy` with the
+fork's own `mpy-cross` (build it once: `make -C firmware/micropython/mpy-cross`),
+writes `boot.py`, `relay.mpy`, `reply_cache.mpy` and `heartbeat.mpy` with
+`board_deploy.py`, checks each
 file's SHA-256 by reading it back, and resets the board so the relay starts. It
 takes about 25 s. `./deploy.sh --no-reset` only deploys.
+
+**MQTT heartbeat settings.** `deploy.sh` also writes `/flash/mqtt.json` (broker
+address `192.0.2.30` by default, the `discovery-relay` account and its password)
+from the `mosquitto/relay-password` entry in the `pass` store, so the password is
+never in this repo. Without that entry the heartbeat stays off and the relay
+runs as before. `MQTT_HOST=<ip> ./deploy.sh` points it at another broker (for
+testing against a local one), `NO_MQTT=1 ./deploy.sh` leaves the settings on the
+board as they are. The board needs no other change to use the heartbeat.
 
 Why `.mpy` and not the source: compiling the 30 KB `relay.py` on the board
 fragments its small heap. With the source on the board a 2 KB receive buffer

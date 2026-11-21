@@ -166,6 +166,22 @@ The relay answers Kids_Media searches from memory instead of forwarding each one
 1. **The 30 KB `relay.py` fragmented the board's heap when compiled there**: a 2 KB receive buffer could not be allocated although 51 KB were free (`memory allocation failed, allocating 2049 bytes` every few seconds). The relay now ships precompiled (`.mpy`, `deploy.sh`), reads datagrams into a 1 KB buffer, and retries once after a collection. With that: no errors, a constant 51 KB free.
 2. **A software reset left the board dead**, which looked like a firmware problem and would have made an armed watchdog harmful. It was caused by the debugger sessions used for development (see `prototype-micropython/build-instructions.md`, "Resets"); once the debug state is cleared, `machine.reset()` and a watchdog reset both recover the relay in about 15 s. `clear_debug.py` does it.
 
+## Heartbeat to Home Assistant (added 2026-10-15)
+
+So that a dead relay shows up on the family dashboard instead of as a TV that quietly stops listing the media servers, the relay publishes an MQTT heartbeat to a Mosquitto broker on the NAS. Built in `prototype-micropython/heartbeat.py` (host-tested, 6 tests) and driven from `relay.py`'s main loop. The broker, the Home Assistant side and the reasoning live in home-infra `docs/50-platform-operations/service-availability/mqtt-broker.adoc`.
+
+- **What it sends:** `online` (retained) on topic `homeinfra/discovery-relay/status` every 60 s. The broker holds an MQTT last will `offline` (retained) for the topic and publishes it when the connection dies without a DISCONNECT (power loss, crash, cable pulled). Home Assistant additionally expires the sensor after 180 s, which covers a board that hangs with its connection still up.
+- **Network:** the relay connects from its Trusted netif to the NAS (192.0.2.30:1883), the same VLAN as the NAS, so no firewall rule is involved. The Kids_Media netif never touches the broker.
+- **Truthful signal:** the heartbeat is sent from inside the relay's loop, and only while every VLAN has a lease (`healthy`). A hung loop stops sending, and so does a relay that lost a lease. A timer running beside the loop would have kept saying `online`.
+- **It must not hurt the relay:** every socket call has a one-second timeout, a failure closes the connection and retries after 30 s, and nothing raises into the loop. A dead broker costs one short stall per retry. MQTT 3.1.1, QoS 0, publish-only, three packets built by hand: the library client has no connect timeout.
+- **Credentials:** `/flash/mqtt.json`, written by `deploy.sh` from the `pass` store; the repo holds none. The account can only write the one status topic, so a stolen board password buys nothing else.
+- **Switches:** none in `relay.py`; no `mqtt.json`, no heartbeat. `INTERVAL_MS`, `KEEPALIVE_S`, `CONNECT_TIMEOUT_S`, `RETRY_MS` in `heartbeat.py`.
+- **Verified (2026-10-15):**
+  - *Packets:* against a real Mosquitto 2.1.2: accepted, retained `online` received by a reader, `offline` delivered when the connection is aborted without a DISCONNECT.
+  - *On the board, broker up:* heartbeat sent within about 35 s of boot (after both leases), `mqtt up sent=1 fail=0` in the status line, 48 KB heap free (the same as without MQTT), cache and announcements unchanged. The board's reset left its connection open without a DISCONNECT, so the broker published the last will (`offline`, retained) and the next boot's `online` replaced it: seen by a reader as `offline` then `online`.
+  - *On the board, broker unreachable* (`mqtt.json` pointed at an unused address for 2 minutes): no errors, retries counted (`mqtt down sent=0 fail=2`), 250 of 250 pings answered with a worst round trip of 0.76 ms, heap steady. The relay's UDP sockets are unaffected by the one-second connect stall because lwIP keeps receiving while the main loop waits.
+  - *Not tested:* a Kids_Media search during a connect stall (the stall is at most 1 s per 30 s and the 16-deep UDP queue absorbs a normal burst), and the dashboard's full chain, which belongs to the home-infra docs.
+
 ## Still open
 
 - **A hardware test kit** for all of the above is in `prototype-micropython/tests/hardware/` (`README.md` there); the results here were produced with it or with its earlier versions.

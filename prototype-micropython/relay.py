@@ -48,6 +48,7 @@ import select
 import time
 import vlanrelay
 import reply_cache as rc
+import heartbeat
 
 # --- Configuration ----------------------------------------------------------
 
@@ -245,8 +246,10 @@ class Pending:
 
 class Relay:
     def __init__(self, wdt=None, routes=None, cache=None, ssdp_allow=None,
-                 announce=None):
+                 announce=None, beat=None):
         self.wdt = wdt
+        # MQTT heartbeat to Home Assistant; off unless /flash/mqtt.json exists.
+        self.beat = heartbeat.Heartbeat() if beat is None else beat
         self.routes = ROUTES if routes is None else routes
         self.cache_enabled = CACHE if cache is None else cache
         self.announce_enabled = ANNOUNCE if announce is None else announce
@@ -631,11 +634,12 @@ class Relay:
         c = self.counts
         return ("status: %s | pending=%d q=%d cached=%d live=%d replies=%d dups=%d "
                 "filtered=%d dropped=%d errors=%d | cache ssdp=%d jellyfin=%d "
-                "refreshes=%d announced=%d | fw %s | heap free %d") % (
+                "refreshes=%d announced=%d | mqtt %s | fw %s | heap free %d") % (
             " ".join(parts), len(self.pending), c["queries"], c["cached"],
             c["relayed"], c["replies"], c["dups"], c["filtered"], c["dropped"],
             c["errors"], len(self.ssdp_cache.entries), len(self.jf_cache.items),
-            c["refreshes"], c["announced"], vlanrelay.stats(), gc.mem_free())
+            c["refreshes"], c["announced"], self.beat.status(), vlanrelay.stats(),
+            gc.mem_free())
 
     def step(self):
         now = time.ticks_ms()
@@ -657,6 +661,9 @@ class Relay:
             self.queue_alive(now)
             self.next_announce = time.ticks_add(now, ANNOUNCE_MS)
         self.send_outbox()
+        # From inside the loop on purpose: a hung loop stops the heartbeat.
+        # "Healthy" is the relay's job being possible: every VLAN has a lease.
+        self.beat.tick(now, all(v.bound for v in self.vlans.values()))
         socks = list(self.listen) + list(self.pending)
         readable, _, _ = select.select(socks, [], [], SELECT_S)
         self.feed()
@@ -722,5 +729,5 @@ class Relay:
                 time.sleep_ms(500)
 
 
-def run(wdt=None, routes=None, cache=None, ssdp_allow=None, announce=None):
-    Relay(wdt, routes, cache, ssdp_allow, announce).run()
+def run(wdt=None, routes=None, cache=None, ssdp_allow=None, announce=None, beat=None):
+    Relay(wdt, routes, cache, ssdp_allow, announce, beat).run()

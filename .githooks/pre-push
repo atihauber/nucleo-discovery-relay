@@ -43,7 +43,7 @@ blocked() {
 # --- 1. host-side Python tests ---------------------------------------------
 if command -v python3 >/dev/null 2>&1; then
     echo "pre-push: running the host-side tests..."
-    for t in prototype-micropython/tests/test_relay.py prototype-micropython/tests/test_cache.py; do
+    for t in prototype-micropython/tests/test_relay.py prototype-micropython/tests/test_cache.py prototype-micropython/tests/test_heartbeat.py; do
         if ! out=$(PYTHONDONTWRITEBYTECODE=1 python3 "$t" 2>&1); then
             echo "$out" | tail -25 >&2
             blocked "$t failed."
@@ -59,7 +59,7 @@ if [ -x "$MPY_CROSS" ]; then
     echo "pre-push: checking the board-side files with mpy-cross..."
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    for f in prototype-micropython/relay.py prototype-micropython/reply_cache.py prototype-micropython/boot_relay.py; do
+    for f in prototype-micropython/relay.py prototype-micropython/reply_cache.py prototype-micropython/heartbeat.py prototype-micropython/boot_relay.py; do
         if ! out=$("$MPY_CROSS" -o "$tmp/check.mpy" "$f" 2>&1); then
             echo "$out" >&2
             blocked "mpy-cross rejected $f (MicroPython cannot compile it)."
