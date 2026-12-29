@@ -35,6 +35,12 @@ def location_host_port(loc):
     return (host, port or b"80")
 
 
+def device_of(usn):
+    """b'uuid:X::urn:...:MediaServer:1' -> b'uuid:X': the device an entry
+    belongs to (a bare b'uuid:X' is its own device)."""
+    return usn.split(b"::", 1)[0]
+
+
 class Entry:
     """One cached SSDP reply: the device's own answer, verbatim."""
 
@@ -55,7 +61,12 @@ class SsdpCache:
     LOCATION (the device description URL) points at one of them. Empty means
     anything is allowed. This one list is the policy for which devices a
     client VLAN may see, in cached and live mode alike.
-    expire_ms: an entry not refreshed for this long is dropped.
+    expire_ms: a device not heard from for this long is dropped, with all its
+    entries. Freshness is per device, not per entry: any reply or announcement
+    from the device refreshes every entry it has, so one lost datagram in a
+    refresh burst cannot expire one entry of a device that is still answering
+    (and the byebye announced for it would make clients such as VLC drop the
+    whole server).
     """
 
     def __init__(self, allow=(), expire_ms=660000):
@@ -85,17 +96,26 @@ class SsdpCache:
         new = key not in self.entries
         self.entries[key] = Entry(st, usn, h.get(b"LOCATION", b""),
                                   h.get(b"SERVER", b""), raw, now, vid)
+        self.touch(usn, now, vid)
         return new
 
-    def alive(self, usn, now, vid):
-        """A NOTIFY ssdp:alive for `usn`: refresh its entries. Returns how
-        many entries there were (0: not known yet)."""
+    def touch(self, usn, now, vid):
+        """Marks every entry of `usn`'s device as seen now. Returns how many
+        entries have exactly this USN."""
+        dev = device_of(usn)
         n = 0
         for e in self.entries.values():
-            if e.usn == usn and e.vid == vid:
+            if e.vid == vid and device_of(e.usn) == dev:
                 e.seen = now
-                n += 1
+                if e.usn == usn:
+                    n += 1
         return n
+
+    def alive(self, usn, now, vid):
+        """A NOTIFY ssdp:alive for `usn`: the device is up, so all its entries
+        are refreshed. Returns how many entries have exactly this USN (0: this
+        one is not known yet, and the caller should learn it)."""
+        return self.touch(usn, now, vid)
 
     def fresh(self, now, vids=None):
         return [e for e in self.entries.values()

@@ -135,11 +135,13 @@ def test_alive_and_byebye_units():
     for raw in MEDIA_REPLIES:
         c.learn(raw, 0, 9)
     assert c.alive(UUID + b"::" + ROOT, 900, 9) == 1
-    assert len(c.fresh(1500)) == 1, "only the refreshed entry is still fresh"
+    assert len(c.fresh(1500)) == 6, "an alive for one entry refreshes the whole device"
+    assert c.alive(UUID + b"::urn:x:service:New:1", 900, 9) == 0, "an unknown entry of a known device reports 0"
+    assert c.alive(UUID + b"::" + ROOT, 900, 50) == 0, "another VLAN's device is not touched"
     gone = c.remove_usn(UUID, 9)
-    assert len(gone) == 6 or len(gone) == 5 or len(gone) >= 5, len(gone)
+    assert len(gone) == 6, len(gone)
     assert not c.entries
-    print("ok  cache: alive refreshes one entry; byebye of the bare device removes all its entries")
+    print("ok  cache: alive refreshes the whole device; byebye of the bare device removes all its entries")
 
 
 def test_notify_builders():
@@ -212,6 +214,37 @@ def test_cache_expires_back_to_live():
     print("ok  expiry: two missed refreshes drop the entries, byebye is queued, queries go live again")
 
 
+def test_lost_datagram_does_not_expire_one_entry():
+    # Found 2026-12-29 while looking into VLC on a phone on Kids_Media no
+    # longer listing the NAS (whether it caused that is not known: no log).
+    # A refresh burst is 10 datagrams within a millisecond (6 media + 4 DSM)
+    # for 5 Ethernet receive buffers. If the MediaServer:1 reply was lost in
+    # two refreshes running while its five siblings arrived, per-entry expiry
+    # dropped just that entry and announced its byebye (VLC removes the whole
+    # server on any of its byebyes), and every later search for MediaServer:1
+    # - the only type VLC asks for - was answered from the warm cache with
+    # nothing.
+    r = cached_relay(announce=True)
+    siblings = [x for x in MEDIA_REPLIES if rc.parse_headers(x)[b"ST"] != MSERVER]
+    for _ in range(2):
+        T.advance(relay.CACHE_REFRESH_MS)
+        for raw in siblings:
+            r.ssdp_cache.learn(raw, T.NOW[0], 9)
+    T.advance(relay.CACHE_EXPIRE_MS - 2 * relay.CACHE_REFRESH_MS + 1000)
+    r.expire(T.NOW[0])
+    assert len(r.ssdp_cache.entries) == 6, "the device answered, so none of its entries expire"
+    assert not [d for _, d in r.outbox if b"ssdp:byebye" in d], "no byebye for a device that is up"
+    vlc = ("198.51.100.60", 45000)
+    T.query(r, "ssdp", msearch(MSERVER, 5), vlc)
+    assert len(sent_to(r, vlc)) == 1, "VLC's MediaServer:1 search is answered"
+    # A device that goes silent still expires as a whole, with all its byebyes.
+    T.advance(relay.CACHE_EXPIRE_MS + 1)
+    r.expire(T.NOW[0])
+    assert not r.ssdp_cache.entries
+    assert len([d for _, d in r.outbox if b"ssdp:byebye" in d]) == 6
+    print("ok  a datagram lost in two refreshes does not expire one entry of a device that answers")
+
+
 def test_refresh_fills_the_cache():
     r = cached_relay(warm=False)
     r.cache_due = {"ssdp": T.NOW[0], "jellyfin": T.NOW[0]}
@@ -252,8 +285,8 @@ def test_notify_from_the_server():
     ev = UUID + b"::" + ROOT
     T.listener(r, "ssdp").inbox.append((notify(b"ssdp:alive", ev, ROOT), nas))
     T.pump(r)
-    T.advance(2000)                                   # the others expire, the refreshed one does not
-    assert [e.usn for e in r.ssdp_cache.fresh(T.NOW[0])] == [ev], "alive refreshed that entry"
+    T.advance(2000)                                   # past the old expiry: the device stays
+    assert len(r.ssdp_cache.fresh(T.NOW[0])) == 6, "alive refreshed every entry of the device"
     # an allowed device we do not know triggers an early refresh
     r.cache_due = {"ssdp": T.NOW[0] + 200000}
     T.listener(r, "ssdp").inbox.append((notify(b"ssdp:alive", UUID + b"::urn:x:service:New:1", b"urn:x:service:New:1"), nas))
@@ -265,7 +298,7 @@ def test_notify_from_the_server():
                                                b"http://192.0.2.30:5000/ssdp/desc-DSM-bond0.xml"), nas))
     T.pump(r)
     assert r.cache_due["ssdp"] == T.NOW[0] + 200000
-    print("ok  notify in: alive refreshes an entry or triggers a refresh; disallowed devices are ignored")
+    print("ok  notify in: alive refreshes the device or triggers a refresh; disallowed devices are ignored")
 
 
 def test_byebye_removes_and_announces():
