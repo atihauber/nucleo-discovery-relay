@@ -19,7 +19,21 @@ import time
 import network
 
 lan = network.LAN()
-lan.active(True)
+# lan.active(True) waits at most 10 s for an Ethernet link and then raises
+# ETIMEDOUT (ports/stm32/eth.c, PHY_INIT_TIMEOUT_MS). Uncaught, that left the
+# board at a REPL with no relay until someone reset it (seen 2026-12-29, the
+# cable out after moving the board): a switch that comes up after the board
+# (power cut, switch update) would do the same. So keep trying; the driver
+# undoes its own half-done start before it raises.
+tries = 0
+while True:
+    try:
+        lan.active(True)
+        break
+    except OSError as e:
+        tries += 1
+        print("boot.py: no Ethernet link (%r), attempt %d, retrying in 5 s" % (e, tries))
+        time.sleep(5)
 # Give the PHY a moment to establish the link before the netifs start DHCP.
 time.sleep(2)
 
