@@ -1,0 +1,26 @@
+@startuml how-it-works
+title How the relay lets media clients find the NAS
+
+skinparam componentStyle rectangle
+skinparam defaultTextAlignment center
+left to right direction
+
+package "Kids_Media\nVLAN 237 · 198.51.100.0/24" as kids #FFCC99 {
+  component "TV, Kodi box, phone\nDLNA and Jellyfin clients" as client
+}
+
+component "Discovery relay\nNUCLEO-F429ZI on one 802.1Q trunk port\nVLANs 237 and 9 tagged\nown MAC and DHCP address on each" as relay #FFD9A0
+
+component "Router\nroutes unicast between the VLANs (ACL)\nstops broadcast and multicast" as router
+
+package "Trusted\nVLAN 9 · 192.0.2.0/24" as trusted #BBFFBB {
+  component "NAS 192.0.2.30\nJellyfin: UDP 7359 broadcast\nDLNA media server: SSDP 239.255.255.250:1900" as nas
+}
+
+client --> relay : 1. search: SSDP M-SEARCH,\lJellyfin broadcast\l
+relay --> nas : 2. same search, sent from\lthe relay's VLAN 9 address\l
+nas --> relay : 3. replies,\lkept in a cache\l
+relay --> client : 4. only the allowed replies,\le.g. the media server\l
+client ==> router : 5. playback: plain routed unicast,\lthe relay is not involved\l
+router ==> nas
+@enduml

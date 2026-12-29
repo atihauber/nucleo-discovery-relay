@@ -1,8 +1,8 @@
 # Nucleo Discovery Relay
 
 A cross-VLAN discovery-protocol relay running on a STM32 NUCLEO-F429ZI,
-built to let broadcast/multicast discovery protocols (Jellyfin discovery,
-later SSDP) cross an otherwise-isolated VLAN boundary without opening
+built to let broadcast/multicast discovery protocols (Jellyfin discovery
+and SSDP) cross an otherwise-isolated VLAN boundary without opening
 general routing between the two networks.
 
 ## Why this exists
@@ -19,6 +19,22 @@ carrying both VLANs tagged. It inspects only the specific discovery
 protocols it's scoped to handle, and re-transmits matching packets onto
 the other VLAN — nothing else crosses. It is deliberately not a general
 bridge or router.
+
+## How it works
+
+In this network the media servers (Jellyfin and a DLNA media server) run on a NAS in the Trusted VLAN, and the TV, the Kodi box and the kids' phones are in Kids_Media. A client has to find the server before it can play anything, and its search never leaves its own VLAN. The relay carries just those searches and their replies across:
+
+![How the relay lets media clients find the NAS](docs/how-it-works.svg)
+
+1. A client on Kids_Media sends a discovery search: an SSDP `M-SEARCH` to 239.255.255.250:1900, or a Jellyfin broadcast to UDP 7359.
+2. The relay sends the same search on Trusted, from its own address there. It keeps the NAS's replies in a cache, refreshed in the background, so most searches are answered from memory within a few milliseconds.
+3. The NAS answers the relay.
+4. The relay passes on only the replies the site file allows (for example the media server, not the NAS's own DSM entries), back to the client that asked.
+5. The client now knows the server's address and connects to it directly. Playback is ordinary routed unicast that the router's ACL allows; the relay plays no part in it.
+
+Routes go one way: Kids_Media may discover devices on Trusted, not the reverse. The addresses are examples from the documentation ranges (RFC 5737).
+
+The diagram's source is `docs/how-it-works.puml`. GitHub doesn't render PlantUML, so the SVG next to it is committed: render it again after changing the source (`plantuml -tsvg docs/how-it-works.puml`).
 
 ## Scope
 
@@ -73,5 +89,5 @@ single-netif relay, kept in `prototype-micropython/legacy-single-netif/`.
 
 ## Related
 
-Part of a larger home network project. See `docs/network-topology.puml`
-for how this device fits into the broader VLAN layout.
+Part of a larger home network project. The diagram under "How it works"
+shows the part of that network this device connects.
