@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compiles the relay's Python to .mpy with the fork's mpy-cross and deploys it
-# to the board (boot.py, relay.mpy, reply_cache.mpy, heartbeat.mpy) and, if the
+# to the board (boot.py, relay.mpy, reply_cache.mpy, heartbeat.mpy, ramlog.mpy) and, if the
 # pass store has the relay's MQTT password, its broker settings (mqtt.json),
 # then resets.
 #
@@ -20,7 +20,7 @@ PY="${PYTHON:-$HOME/.venvs/nucleo/bin/python}"
 [ -x "$MPY_CROSS" ] || { echo "build mpy-cross first: make -C ../firmware/micropython/mpy-cross" >&2; exit 1; }
 OUT="$(mktemp -d)"
 trap 'shred -u "$OUT"/mqtt.json 2>/dev/null; rm -rf "$OUT"' EXIT
-for m in relay reply_cache heartbeat; do "$MPY_CROSS" -o "$OUT/$m.mpy" "$m.py"; done
+for m in relay reply_cache heartbeat ramlog; do "$MPY_CROSS" -o "$OUT/$m.mpy" "$m.py"; done
 # The broker settings hold a password, so they come from the pass store at
 # deploy time and never touch the repo. Plaintext on the board's flash is the
 # accepted cost: the account can only write one status topic (see
@@ -40,6 +40,6 @@ fi
 RESET=--reset
 [ "${1:-}" = "--no-reset" ] && RESET=
 # rm: first: the board prefers a .py over a .mpy of the same name.
-"$PY" board_deploy.py $RESET rm:relay.py rm:reply_cache.py rm:heartbeat.py \
+"$PY" board_deploy.py $RESET rm:relay.py rm:reply_cache.py rm:heartbeat.py rm:ramlog.py \
     boot_relay.py:boot.py "$OUT/relay.mpy:relay.mpy" "$OUT/reply_cache.mpy:reply_cache.mpy" \
-    "$OUT/heartbeat.mpy:heartbeat.mpy" "${EXTRA[@]}"
+    "$OUT/heartbeat.mpy:heartbeat.mpy" "$OUT/ramlog.mpy:ramlog.mpy" "${EXTRA[@]}"

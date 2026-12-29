@@ -17,8 +17,8 @@ no holds:
     answered at once from memory (reply_cache.py) and nothing is sent to the
     servers. The cache is filled by live replies, refreshed from the server
     VLANs every CACHE_REFRESH_MS, kept alive by the servers' own NOTIFY
-    announcements, and an entry that was not refreshed for two cycles is
-    dropped (and a byebye announced).
+    announcements, and a device not heard from for two cycles is dropped
+    with all its entries (and a byebye announced for each).
   * LIVE FORWARDING. When the cache is cold (just booted, or the server has
     been silent), the query is re-sent from a NEW socket bound to the target
     VLAN's own address (the firmware routes by source address). The server's
@@ -33,6 +33,10 @@ no holds:
   * ANNOUNCING. The cached devices are announced into the client VLANs with
     NOTIFY ssdp:alive (periodically, and when a device is learned), and with
     ssdp:byebye when one disappears, so clients that only listen find them.
+  * LOG. What the relay did (client searches and their answers, cache
+    changes, leases, errors) is kept in a RAM ring buffer (ramlog.py) and
+    served on LOG_PORT to the VLANs in LOG_VLANS only. Read it with
+    relay_log.py. Not a relayed protocol: it never crosses a VLAN.
 
 Run from boot_relay.py (deployed as boot.py), or from the REPL:
     import network, vlanrelay, relay
@@ -49,6 +53,7 @@ import time
 import vlanrelay
 import reply_cache as rc
 import heartbeat
+import ramlog
 
 # --- Configuration ----------------------------------------------------------
 
@@ -91,6 +96,18 @@ REFRESH_QUERY = {
     "jellyfin": b"who is JellyfinServer?",
 }
 SSDP_DEST = ("239.255.255.250", 1900)
+
+# The RAM log's read endpoint (relay_log.py). LOG_PORT None: no endpoint (the
+# log is still kept and printed). Requests are answered only from LOG_VLANS,
+# at most LOG_RATE a second; each answer carries up to LOG_CHUNK bytes.
+LOG_PORT = 7365
+LOG_VLANS = (9,)
+LOG_RATE = 20
+LOG_CHUNK = 1100
+STATUS_LOG_MS = 3 * 60 * 60 * 1000  # a status line goes into the log this often
+MAX_CLIENTS = 32                    # clients remembered for the state dump
+SHED_AFTER = 10                     # receive buffers not allocated within a status
+                                    # interval before the log gives its memory back
 
 # Set True (or relay.DEBUG = True from the REPL) to print every datagram a
 # relayed query's socket receives, with its source address.
@@ -143,6 +160,33 @@ def _ssdp_key(data):
 
 def _same(data):
     return hash(data)
+
+
+def _short_st(st):
+    # b"urn:schemas-upnp-org:device:MediaServer:1" -> "device:MediaServer:1"
+    s = st.decode() if isinstance(st, bytes) else str(st)
+    if s[:4].lower() == "urn:":
+        s = s.split(":", 2)[-1]
+    return s[:48] or "-"
+
+
+def _query_st(data):
+    for line in data.split(b"\r\n"):
+        if line[:3].lower() == b"st:":
+            return line[3:].strip()
+    return b""
+
+
+def _reset_cause():
+    try:
+        import machine
+        c = machine.reset_cause()
+        for name in ("PWRON_RESET", "HARD_RESET", "WDT_RESET", "DEEPSLEEP_RESET", "SOFT_RESET"):
+            if getattr(machine, name, None) == c:
+                return name.lower()
+        return str(c)
+    except Exception:
+        return "unknown"
 
 
 # The explicit, auditable list of what this relay will forward. Nothing
@@ -246,8 +290,17 @@ class Pending:
 
 class Relay:
     def __init__(self, wdt=None, routes=None, cache=None, ssdp_allow=None,
-                 announce=None, beat=None):
+                 announce=None, beat=None, log=None):
         self.wdt = wdt
+        # First, while the heap is still in one piece: the log's buffer.
+        self.log = ramlog.RamLog() if log is None else log
+        self.log_sock = None
+        self.log_out = bytearray(LOG_CHUNK + 160)   # answers are built in here
+        self.log_window = [0, 0]                     # [uptime second, requests in it]
+        self.clients = {}                            # client ip -> [last seen s, queries]
+        self.mqtt_up = None
+        self.next_status_log = time.ticks_ms()
+        self.mem_errors = 0      # receive buffers not allocated since the last status line
         # MQTT heartbeat to Home Assistant; off unless /flash/mqtt.json exists.
         self.beat = heartbeat.Heartbeat() if beat is None else beat
         self.routes = ROUTES if routes is None else routes
@@ -284,8 +337,8 @@ class Relay:
                 vlanrelay.add_netif(vid, mac, HOSTNAME % vid)
             except RuntimeError:
                 pass  # already added: relay restarted from the REPL
-        print("relay: waiting for DHCP leases on VLANs",
-              ", ".join(str(v) for v, _ in VLANS))
+        self.log.write("relay: waiting for DHCP leases on VLANs " +
+                       ", ".join(str(v) for v, _ in VLANS))
         t0 = time.ticks_ms()
         while True:
             for v in self.vlans.values():
@@ -293,19 +346,25 @@ class Relay:
             if all(v.bound for v in self.vlans.values()):
                 break
             if time.ticks_diff(time.ticks_ms(), t0) > BIND_TIMEOUT_MS:
-                print("relay: not every VLAN bound yet, continuing; the rest "
-                      "join when their lease arrives")
+                self.log.write("relay: not every VLAN bound yet, continuing; "
+                               "the rest join when their lease arrives")
                 break
             self.feed()
             time.sleep_ms(200)
         for v in self.vlans.values():
-            print("relay: VLAN", v.vid, "bound" if v.bound else "NOT bound", v.ip)
+            self.log.write("relay: VLAN %d %s %s" % (v.vid, "bound" if v.bound else "NOT bound", v.ip))
         for proto in PROTOCOLS:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("0.0.0.0", proto["port"]))
             s.setblocking(False)
             self.listen[s] = proto
+        if LOG_PORT:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("0.0.0.0", LOG_PORT))
+            s.setblocking(False)
+            self.log_sock = s
         self.join_groups()
 
     def join_groups(self):
@@ -324,7 +383,7 @@ class Relay:
                 if proto["group"]:
                     vlanrelay.join_group(vid, _group_bytes(proto["group"]))
             v.joined = True
-            print("relay: VLAN", vid, "joined multicast groups")
+            self.log.write("relay: VLAN %d joined multicast groups" % vid)
 
     # -- helpers -------------------------------------------------------------
 
@@ -369,8 +428,8 @@ class Relay:
         and logged) if the table is full or the send failed."""
         if len(self.pending) >= MAX_PENDING:
             self.counts["dropped"] += 1
-            print(proto["name"], ": too many queries in flight, dropped",
-                  client[0] if client else "cache refresh")
+            self.log.note("%s: too many queries in flight, dropped %s" % (
+                proto["name"], client[0] if client else "cache refresh"))
             return False
         s = None
         try:
@@ -384,7 +443,7 @@ class Relay:
             if s is not None:
                 s.close()
             self.counts["errors"] += 1
-            print(proto["name"], ": could not query VLAN", target.vid, "-", e)
+            self.log.note("%s: could not query VLAN %d - %r" % (proto["name"], target.vid, e))
             return False
         self.pending[s] = Pending(s, proto, client, client_vlan, target,
                                   time.ticks_add(now, window), qkey, now, purpose)
@@ -409,6 +468,7 @@ class Relay:
             self.counts["dropped"] += 1
             return  # no route from this VLAN
         self.counts["queries"] += 1
+        self.seen_client(src_ip)
         now = time.ticks_ms()
         qkey = (src_ip, src_port, hash(data))
         last = self.recent.get(qkey)
@@ -427,8 +487,8 @@ class Relay:
                                    src, qkey):
                 continue
             self.counts["relayed"] += 1
-            print(proto["name"], ": query", src_ip, "-> VLAN", vid,
-                  "(live, window", window, "ms)")
+            self.log.note("%s: query %s %s -> VLAN %d live" % (
+                proto["name"], src_ip, self.what(proto, data), vid))
 
     def serve_cached(self, proto, data, src, targets, client, now):
         """Answers a client query from memory. Returns False when the cache
@@ -454,12 +514,12 @@ class Relay:
                 sent += 1
             except OSError as e:
                 self.counts["errors"] += 1
-                print(proto["name"], ": could not answer", client[0], "-", e)
+                self.log.note("%s: could not answer %s - %r" % (proto["name"], client[0], e))
                 break
         self.counts["cached"] += 1
         self.counts["replies"] += sent
-        print(proto["name"], ": query", client[0], "answered from cache,",
-              sent, "reply(ies)")
+        self.log.note("%s: query %s %s -> cache, %d of %d sent" % (
+            proto["name"], client[0], self.what(proto, data), sent, len(replies)))
         return True
 
     # -- notify path ---------------------------------------------------------
@@ -491,7 +551,7 @@ class Relay:
                         self.cache_due["ssdp"] = soon
         elif nts == b"ssdp:byebye":
             for e in self.ssdp_cache.remove_usn(usn, src.vid):
-                print("ssdp : byebye from", src_ip, "-", e.usn[:48])
+                self.log.write("ssdp: byebye from %s - cache - %s" % (src_ip, _short_st(e.st)))
                 self.queue_byebye(e)
 
     # -- announcements -------------------------------------------------------
@@ -521,7 +581,7 @@ class Relay:
                 self.counts["announced"] += 1
             except OSError as e:
                 self.counts["errors"] += 1
-                print("ssdp : could not announce on VLAN", vid, "-", e)
+                self.log.note("ssdp: could not announce on VLAN %d - %r" % (vid, e))
 
     # -- reply path ----------------------------------------------------------
 
@@ -540,9 +600,14 @@ class Relay:
                 return  # a device this client VLAN may not see
             if self.cache_enabled:
                 if self.ssdp_cache.learn(data, now, vid):
+                    self.log.write("ssdp: cache + %s (VLAN %d, %d entries)" % (
+                        _short_st(rc.parse_headers(data).get(b"ST", b"")), vid,
+                        len(self.ssdp_cache.entries)))
                     self.schedule_announce(now)
         elif self.cache_enabled:
-            self.jf_cache.learn(data, now, vid)
+            if self.jf_cache.learn(data, now, vid):
+                self.log.write("jellyfin: cache + reply from VLAN %d (%d entries)" % (
+                    vid, len(self.jf_cache.items)))
         if p.purpose == "refresh":
             p.forwarded += 1
             return
@@ -555,8 +620,8 @@ class Relay:
         except OSError as e:
             # Not marked as seen, so a repeat of this reply gets another try.
             self.counts["errors"] += 1
-            print(p.proto["name"], ": could not forward a reply to",
-                  p.client[0], "-", e)
+            self.log.note("%s: could not forward a reply to %s - %r" % (
+                p.proto["name"], p.client[0], e))
             return
         p.seen.add(key)
         p.forwarded += 1
@@ -579,19 +644,111 @@ class Relay:
                     if p.forwarded == 0:
                         # Nothing answered: look again soon, not in 5 minutes.
                         self.cache_due[p.proto["name"]] = time.ticks_add(now, CACHE_RETRY_MS)
+                        self.log.note("%s: cache refresh from VLAN %d got no answer" % (
+                            p.proto["name"], p.target_vlan.vid))
                 else:
-                    print(p.proto["name"], ": query from", p.client[0],
-                          "done:", p.forwarded, "reply(ies) forwarded,",
-                          p.received - p.forwarded, "duplicate(s)")
+                    self.log.note("%s: query %s done live, %d forwarded" % (
+                        p.proto["name"], p.client[0], p.forwarded))
                 self.close(p)
         if self.cache_enabled:
             for e in self.ssdp_cache.expire(now):
-                print("ssdp : cache entry expired -", e.usn[:48])
+                self.log.write("ssdp: cache - %s expired (VLAN %d)" % (_short_st(e.st), e.vid))
                 self.queue_byebye(e)
-            self.jf_cache.expire(now)
+            if self.jf_cache.expire(now):
+                self.log.write("jellyfin: cache - reply expired")
         for k in list(self.recent):
             if time.ticks_diff(now, self.recent[k]) > DEDUP_MS * 4:
                 del self.recent[k]
+
+    # -- log -----------------------------------------------------------------
+
+    def what(self, proto, data):
+        return _short_st(_query_st(data)) if proto["name"] == "ssdp" else "who-is"
+
+    def seen_client(self, ip):
+        c = self.clients.get(ip)
+        if c is None:
+            if len(self.clients) >= MAX_CLIENTS:
+                oldest = min(self.clients, key=lambda k: self.clients[k][0])
+                del self.clients[oldest]
+            c = self.clients[ip] = [0, 0]
+        c[0] = self.log.uptime()
+        c[1] += 1
+
+    def watch_vlans(self, before):
+        # Lease changes, from what refresh() read: (bound, ip) before and now.
+        for v in self.vlans.values():
+            was = before[v.vid]
+            if was == (v.bound, v.ip):
+                continue
+            if not v.bound:
+                self.log.write("relay: VLAN %d lost its lease (was %s)" % (v.vid, was[1]))
+            elif not was[0]:
+                self.log.write("relay: VLAN %d bound %s" % (v.vid, v.ip))
+            else:
+                self.log.write("relay: VLAN %d address %s -> %s" % (v.vid, was[1], v.ip))
+
+    def watch_mqtt(self):
+        if not self.beat.enabled:
+            return
+        up = self.beat.connected
+        if up != self.mqtt_up:
+            self.mqtt_up = up
+            self.log.note("mqtt: heartbeat %s (%s)" % ("up" if up else "down", self.beat.status()))
+
+    def state_text(self):
+        # What a reader sees with `relay_log.py --state`: built only on request.
+        now = time.ticks_ms()
+        up = self.log.uptime()
+        out = [self.status_line()]
+        for e in sorted(self.ssdp_cache.entries.values(), key=lambda e: e.usn):
+            out.append("cache ssdp VLAN %d %-34s seen %d s ago" % (
+                e.vid, _short_st(e.st), time.ticks_diff(now, e.seen) // 1000))
+        for (raw, vid), seen in self.jf_cache.items.items():
+            out.append("cache jellyfin VLAN %d %d bytes, seen %d s ago" % (
+                vid, len(raw), time.ticks_diff(now, seen) // 1000))
+        for ip in sorted(self.clients):
+            last, n = self.clients[ip]
+            out.append("client %s: %d queries, last %d s ago" % (ip, n, up - last))
+        out.append("log: %d bytes written, %d kept, uptime %d s%s" % (
+            self.log.total, min(self.log.total, self.log.size), up,
+            ", OFF: " + self.log.broken if self.log.broken else ""))
+        return "\n".join(out) + "\n"
+
+    def on_log_request(self, data, addr):
+        # Read-only, and only for LOG_VLANS: the log shows which Kids devices
+        # searched, so it is not served into the client VLANs.
+        v = self.vlan_of(addr[0])
+        if v is None or v.vid not in LOG_VLANS or self.own_ip(addr[0]):
+            return
+        up = self.log.uptime()
+        if self.log_window[0] != up:
+            self.log_window[0] = up
+            self.log_window[1] = 0
+        self.log_window[1] += 1
+        if self.log_window[1] > LOG_RATE:
+            return
+        words = data.split()
+        cmd = words[0] if words else b""
+        if cmd == b"log":
+            try:
+                offset = int(words[1].decode()) if len(words) > 1 else 0
+            except ValueError:
+                offset = 0
+            start, n = self.log.span(offset, LOG_CHUNK)
+            head = ("RELAYLOG log up=%d total=%d from=%d size=%d\n" % (
+                up, self.log.total, start, self.log.size)).encode()
+            out = self.log_out
+            out[0:len(head)] = head
+            self.log.copy(out, len(head), start, n)
+            self.log_sock.sendto(memoryview(out)[:len(head) + n], addr)
+        elif cmd == b"state":
+            gc.collect()
+            text = self.state_text().encode()
+            parts = (len(text) + LOG_CHUNK - 1) // LOG_CHUNK or 1
+            for i in range(parts):
+                head = ("RELAYLOG state part=%d/%d up=%d\n" % (i + 1, parts, up)).encode()
+                self.log_sock.sendto(head + text[i * LOG_CHUNK:(i + 1) * LOG_CHUNK], addr)
 
     def cache_size(self, name):
         return len(self.ssdp_cache.entries) if name == "ssdp" else len(self.jf_cache.items)
@@ -643,16 +800,25 @@ class Relay:
 
     def step(self):
         now = time.ticks_ms()
+        self.log.uptime()   # keeps the log's clock across ticks_ms wrap-around
         if time.ticks_diff(now, self.next_refresh) >= 0:
+            before = {v.vid: (v.bound, v.ip) for v in self.vlans.values()}
             for v in self.vlans.values():
                 v.refresh()
+            self.watch_vlans(before)
             self.join_groups()
             self.next_refresh = time.ticks_add(now, NETIF_POLL_MS)
             if not self.pending:
                 gc.collect()  # idle: collect now rather than mid-reply
         if time.ticks_diff(now, self.next_status) >= 0:
-            print(self.status_line())
+            line = self.status_line()
+            print(line)
             self.next_status = time.ticks_add(now, STATUS_MS)
+            self.mem_errors = 0
+            self.log.prune()
+            if time.ticks_diff(now, self.next_status_log) >= 0:
+                self.log._store(line)
+                self.next_status_log = time.ticks_add(now, STATUS_LOG_MS)
         self.expire(now)
         self.refresh_cache(now)
         if (self.announce_enabled and self.cache_enabled
@@ -664,10 +830,25 @@ class Relay:
         # From inside the loop on purpose: a hung loop stops the heartbeat.
         # "Healthy" is the relay's job being possible: every VLAN has a lease.
         self.beat.tick(now, all(v.bound for v in self.vlans.values()))
+        self.watch_mqtt()
         socks = list(self.listen) + list(self.pending)
+        if self.log_sock is not None:
+            socks.append(self.log_sock)
         readable, _, _ = select.select(socks, [], [], SELECT_S)
         self.feed()
         for s in readable:
+            if s is self.log_sock:
+                for _ in range(4):
+                    try:
+                        data, addr = s.recvfrom(64)
+                    except OSError:
+                        break
+                    try:
+                        self.on_log_request(data, addr)
+                    except (OSError, MemoryError):
+                        self.counts["errors"] += 1
+                        self.log.note("relay: log request failed")
+                continue
             proto = self.listen.get(s)
             p = None if proto is not None else self.pending.get(s)
             if proto is None and p is None:
@@ -689,10 +870,19 @@ class Relay:
                     if e.args and e.args[0] == errno.EAGAIN:
                         break
                     self.counts["errors"] += 1
-                    print("relay: socket error:", e)
+                    self.log.note("relay: socket error: %r" % (e,))
                     break
                 except MemoryError:
+                    # Constant text: formatting could fail again for want of
+                    # memory. The status line carries the heap figure.
                     self.counts["errors"] += 1
+                    self.mem_errors += 1
+                    self.log.note("relay: no memory for a receive buffer")
+                    if self.mem_errors >= SHED_AFTER and self.log.size:
+                        # The relay's job comes first: the log's buffer is
+                        # one contiguous block, exactly what is missing.
+                        self.log.shed("shed: no memory for receive buffers")
+                        gc.collect()
                     break
                 try:
                     if proto is not None:
@@ -701,22 +891,24 @@ class Relay:
                         self.on_reply(p, data, addr)
                 except OSError as e:
                     self.counts["errors"] += 1
-                    print("relay: socket error:", e)
+                    self.log.note("relay: socket error: %r" % (e,))
 
     def run(self):
+        self.log.write("boot: reset cause %s, log %d bytes" % (_reset_cause(), self.log.size))
         self.start()
         now = time.ticks_ms()
         self.next_refresh = time.ticks_add(now, NETIF_POLL_MS)
         self.next_status = time.ticks_add(now, STATUS_MS)
+        self.next_status_log = time.ticks_add(now, STATUS_MS)
         self.last_ssdp_refresh = time.ticks_add(now, -60000)
         if self.cache_enabled:
             for proto in PROTOCOLS:
                 self.cache_due[proto["name"]] = time.ticks_add(now, 1000)
         if self.announce_enabled and self.cache_enabled:
             self.next_announce = time.ticks_add(now, ANNOUNCE_MS)
-        print("relay: running (", ", ".join(
-            "%s:%d" % (p["name"], p["port"]) for p in PROTOCOLS),
-            ") cache", "on" if self.cache_enabled else "off")
+        self.log.write("relay: running (%s) cache %s, log on udp:%s" % (
+            ", ".join("%s:%d" % (p["name"], p["port"]) for p in PROTOCOLS),
+            "on" if self.cache_enabled else "off", LOG_PORT or "off"))
         while True:
             try:
                 self.step()
@@ -724,7 +916,10 @@ class Relay:
                 # The whole iteration is guarded, not just packet handling:
                 # one failure must not stop an unattended relay.
                 self.counts["errors"] += 1
-                print("relay: error in main loop:", e)
+                try:
+                    self.log.note("relay: error in main loop: %r" % (e,))
+                except Exception:
+                    pass   # e.g. no memory to format it; never let it out of run()
                 self.feed()
                 time.sleep_ms(500)
 
