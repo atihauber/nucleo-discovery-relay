@@ -8,6 +8,9 @@ plain CPython, no dependencies.
     ./relay_log.py --state    only what the relay holds right now
     ./relay_log.py --log      only the log
     ./relay_log.py --host IP  skip finding the relay
+    ./relay_log.py --site FILE  MAC and broadcast address from the site file
+                                (or set RELAY_SITE; without either, the
+                                example values below are used)
 
 Finding the relay: its address floats in the DHCP pool, but its MAC on
 Trusted is fixed (02:00:00:00:00:a9), so the address is taken from this
@@ -22,6 +25,7 @@ of drift a day). Protocol: relay.py on_log_request().
 """
 
 import argparse
+import os
 import re
 import socket
 import subprocess
@@ -73,15 +77,15 @@ def ask(sock, host, payload, parts=1):
     return []
 
 
-def find(sock, broadcast):
-    ip = neighbour_ip()
+def find(sock, broadcast, mac=MAC):
+    ip = neighbour_ip(mac)
     if ip:
         return ip
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     got = ask(sock, broadcast, b"state")
     if got:
         return got[0][0]["_from"]
-    return neighbour_ip()
+    return neighbour_ip(mac)
 
 
 def wall(up_now, t_now, sec):
@@ -129,17 +133,29 @@ def show_log(sock, host, raw=False):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--host", help="relay's Trusted address (default: find it)")
-    ap.add_argument("--broadcast", default=BROADCAST, help="broadcast address for finding it")
+    ap.add_argument("--site", default=os.environ.get("RELAY_SITE"),
+                    help="site file (default: $RELAY_SITE): the MAC and broadcast address to find the relay by")
+    ap.add_argument("--broadcast", help="broadcast address for finding it (default: from the site file)")
     ap.add_argument("--state", action="store_true", help="only the live state")
     ap.add_argument("--log", action="store_true", help="only the log")
     ap.add_argument("--raw", action="store_true", help="uptime seconds instead of times")
     a = ap.parse_args()
+    mac, broadcast = MAC, BROADCAST
+    if a.site:
+        import site_check
+        try:
+            site = site_check.load(a.site)
+        except site_check.SiteError as e:
+            sys.exit("site: %s" % e)
+        mac = site_check.log_mac(site) or mac
+        broadcast = site.get("log_broadcast", broadcast)
+    broadcast = a.broadcast or broadcast
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", 0))
-    host = a.host or find(sock, a.broadcast)
+    host = a.host or find(sock, broadcast, mac)
     if not host:
         sys.exit("relay not found (MAC %s not in the neighbour table, no answer on %s); "
-                 "give --host, its address is in Omada's client list" % (MAC, a.broadcast))
+                 "give --host, or --site if you haven't" % (mac, broadcast))
     if not a.log:
         show_state(sock, host)
     if not a.state:

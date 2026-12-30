@@ -47,6 +47,7 @@ Run from boot_relay.py (deployed as boot.py), or from the REPL:
 
 import errno
 import gc
+import json
 import socket
 import select
 import time
@@ -56,6 +57,13 @@ import heartbeat
 import ramlog
 
 # --- Configuration ----------------------------------------------------------
+#
+# SITE SETTINGS. VLANS, HOSTNAME, ROUTES, SSDP_ALLOW and LOG_VLANS describe one
+# particular network. The values below are examples (documentation address
+# ranges); on the board, load_site() replaces them from /flash/site.json,
+# which deploy.sh --site copies there. Format: site.example.json. The rest of
+# this section is tuning that holds for any network.
+SITE_FILE = "site.json"
 
 # (vlan_id, MAC). Locally administered, one per VLAN, never reused across
 # VLANs (see dual-mac-redesign.md: the switch rejects one MAC on two VLANs).
@@ -924,5 +932,40 @@ class Relay:
                 time.sleep_ms(500)
 
 
+def _mac(text):
+    """'02:00:00:00:00:A9' -> b'\x02\x00\x00\x00\x00\xa9'."""
+    mac = bytes([int(x, 16) for x in text.split(":")])
+    if len(mac) != 6:
+        raise ValueError("MAC needs 6 bytes: %s" % text)
+    return mac
+
+
+def load_site(path=SITE_FILE):
+    """Replaces the example site settings with the ones in path (format:
+    site.example.json). Returns a line for the log. A missing or broken file
+    leaves the examples in place: the relay still runs and says so, rather
+    than stopping unattended (deploy.sh checks the file before copying it)."""
+    global VLANS, HOSTNAME, ROUTES, SSDP_ALLOW, LOG_VLANS
+    try:
+        with open(path) as f:
+            site = json.load(f)
+        vlans = tuple((int(v), _mac(m)) for v, m in site["vlans"])
+        routes = {int(k): [int(t) for t in ts] for k, ts in site["routes"].items()}
+        allow = tuple((h.encode(), str(p).encode()) for h, p in site.get("ssdp_allow", ()))
+        log_vlans = tuple(int(v) for v in site.get("log_vlans", ()))
+        hostname = site.get("hostname", HOSTNAME)
+        hostname % 1   # must take the VLAN id
+    except OSError:
+        return "site: no %s, running with the built-in EXAMPLE settings" % path
+    except Exception as e:
+        return "site: %s unusable (%r), running with the built-in EXAMPLE settings" % (path, e)
+    VLANS, ROUTES, SSDP_ALLOW, LOG_VLANS, HOSTNAME = vlans, routes, allow, log_vlans, hostname
+    return "site: %s loaded, VLANs %s, %d allowed device(s)" % (
+        path, ", ".join(str(v) for v, _ in VLANS), len(SSDP_ALLOW))
+
+
 def run(wdt=None, routes=None, cache=None, ssdp_allow=None, announce=None, beat=None):
-    Relay(wdt, routes, cache, ssdp_allow, announce, beat).run()
+    note = load_site()
+    r = Relay(wdt, routes, cache, ssdp_allow, announce, beat)
+    r.log.write(note)
+    r.run()

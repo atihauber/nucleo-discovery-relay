@@ -84,6 +84,12 @@ the address-conflict test and arming the watchdog for unattended running. Detail
 and results: `docs/multi-netif-architecture.md`. How to build, flash and
 deploy: `prototype-micropython/build-instructions.md`.
 
+Your own network's settings (VLANs, MACs, routes, which devices may be seen,
+the MQTT broker) go in a site file kept outside the repo, in the format of
+`prototype-micropython/site.example.json`; `deploy.sh --site FILE` checks it
+and puts it on the board. The addresses in this repo are examples from the
+documentation ranges (RFC 5737).
+
 Earlier: Phase 1 (MicroPython prototype) baseline, VLAN hooks and the
 single-netif relay, kept in `prototype-micropython/legacy-single-netif/`.
 

@@ -94,25 +94,26 @@ come back after a `--reset`, this is why.
 
 ## Deploy the Python files
 
+First write a site file for your network: copy `site.example.json` somewhere outside the repo and fill in your own values. It describes one network:
+
+- `vlans`: each VLAN the relay joins, with a locally administered MAC of its own (one per VLAN; the switch rejects one MAC on two VLANs);
+- `routes`: which client VLAN may discover which server VLANs;
+- `ssdp_allow`: the `[host, port]` of the device description URLs a client may see (empty: anything);
+- `log_vlans`: the VLANs allowed to read the RAM log, and `log_broadcast` for `relay_log.py` to find the relay;
+- `mqtt`: the broker for the heartbeat, and the name of the `pass` entry holding its password (the password itself is never in the file).
+
+`site.json` and `mqtt.json` are in `.gitignore`. Then:
+
 ```bash
 cd prototype-micropython
-./deploy.sh
+./deploy.sh --site ~/my-network/site.json      # or: export RELAY_SITE=~/my-network/site.json
 ```
 
-This compiles `relay.py`, `reply_cache.py` and `heartbeat.py` to `.mpy` with the
-fork's own `mpy-cross` (build it once: `make -C firmware/micropython/mpy-cross`),
-writes `boot.py`, `relay.mpy`, `reply_cache.mpy` and `heartbeat.mpy` with
-`board_deploy.py`, checks each
-file's SHA-256 by reading it back, and resets the board so the relay starts. It
-takes about 25 s. `./deploy.sh --no-reset` only deploys.
+`deploy.sh` checks the site file with `site_check.py` first and stops on any mistake (a VLAN missing from `vlans`, a MAC used twice, a hostname without `%d`, ...). There is no default site file on purpose: the example values in the code would make the board run on addresses that don't exist. Then it compiles `relay.py`, `reply_cache.py`, `heartbeat.py` and `ramlog.py` to `.mpy` with the fork's own `mpy-cross` (build it once: `make -C firmware/micropython/mpy-cross`), writes them, `boot.py` and `site.json` with `board_deploy.py`, checks each file's SHA-256 by reading it back, and resets the board so the relay starts. It takes about 25 s. `--no-reset` only deploys.
 
-**MQTT heartbeat settings.** `deploy.sh` also writes `/flash/mqtt.json` (broker
-address `192.0.2.30` by default, the `discovery-relay` account and its password)
-from the `mosquitto/relay-password` entry in the `pass` store, so the password is
-never in this repo. Without that entry the heartbeat stays off and the relay
-runs as before. `MQTT_HOST=<ip> ./deploy.sh` points it at another broker (for
-testing against a local one), `NO_MQTT=1 ./deploy.sh` leaves the settings on the
-board as they are. The board needs no other change to use the heartbeat.
+On the board, `relay.py` loads `/flash/site.json` at start and writes what it loaded into its log (`site: site.json loaded, VLANs ...`). Without the file, or with one it can't use, it keeps the built-in examples and says so in the log (`... running with the built-in EXAMPLE settings`), rather than stopping.
+
+**MQTT heartbeat settings.** `deploy.sh` also writes `/flash/mqtt.json`: broker and user from the site file's `mqtt` section, password from the `pass` entry it names, so the password is never in this repo or in the site file. Without that entry the heartbeat stays as it is on the board. `NO_MQTT=1 ./deploy.sh --site ...` leaves the settings on the board alone. To test against another broker, use a second site file.
 
 Why `.mpy` and not the source: compiling the 30 KB `relay.py` on the board
 fragments its small heap. With the source on the board a 2 KB receive buffer

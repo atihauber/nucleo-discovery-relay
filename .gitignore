@@ -2,3 +2,8 @@
 *.dfu
 *.bin
 __pycache__/
+
+# Site settings and broker credentials belong outside the repo (see
+# prototype-micropython/site.example.json); never commit a real one.
+site.json
+mqtt.json

@@ -1,0 +1,10 @@
+{
+  "_comment": "Site settings for one network. Copy this file outside the repo, fill in your own values, and deploy with ./deploy.sh --site FILE. Example values use documentation address ranges (RFC 5737).",
+  "vlans": [[9, "02:00:00:00:00:A9"], [237, "02:00:00:00:00:AD"]],
+  "hostname": "mpy-relay-v%d",
+  "routes": {"237": [9]},
+  "ssdp_allow": [["192.0.2.30", 50001]],
+  "log_vlans": [9],
+  "log_broadcast": "192.0.2.255",
+  "mqtt": {"host": "192.0.2.30", "port": 1883, "user": "discovery-relay", "password_pass_entry": "mosquitto/relay-password"}
+}
